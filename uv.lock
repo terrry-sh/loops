@@ -654,12 +654,8 @@ name = "vega-punk"
 version = "0.1.0"
 source = { editable = "vega-punk" }
 dependencies = [
-    { name = "eppect" },
-]
-
-[package.optional-dependencies]
-web = [
     { name = "aiohttp" },
+    { name = "eppect" },
     { name = "msgspec" },
 ]
 
@@ -671,9 +667,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", marker = "extra == 'web'", specifier = ">=3.14.5,<4" },
+    { name = "aiohttp", specifier = ">=3.14.5,<4" },
     { name = "eppect", editable = "eppect" },
-    { name = "msgspec", marker = "extra == 'web'", specifier = ">=0.19,<1" },
+    { name = "msgspec", specifier = ">=0.19,<1" },
 ]
 provides-extras = ["web"]
 
