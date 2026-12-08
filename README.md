@@ -13,15 +13,19 @@ Install Python 3.14, [uv](https://docs.astral.sh/uv/), a Rust toolchain with a C
 linker, Node.js 24, and pnpm 11. From the repository root:
 
 ```sh
-uv sync --locked --package vega-punk --extra web
+uv sync --locked --package vega-punk
 pnpm --dir vega-punk/web install --frozen-lockfile
 pnpm --dir vega-punk/web build
-uv run --locked --package vega-punk --extra web vega-punk serve --web-dist vega-punk/web/dist
+uv run --locked --package vega-punk vega-punk serve --web-dist vega-punk/web/dist
 ```
 
 Open the printed loopback URL and enter the access token. The default demo runs
 without provider credentials. Use `--root` to select a workspace. See the
 [Vega-punk guide](vega-punk/README.md) for live models and tool permissions.
+
+To install the CLI in its own environment, run `uv tool install ./vega-punk`
+from the repository root. After building the browser UI as above, run
+`vega-punk serve --web-dist vega-punk/web/dist`.
 
 For Python-only use, skip the web build and run `uv sync --locked --package eppect`
 or `uv sync --locked --package vega-punk`. Both packages resolve from this

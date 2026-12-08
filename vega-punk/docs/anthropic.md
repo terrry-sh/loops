@@ -1,7 +1,7 @@
 # Anthropic model adapter
 
-The first live adapter targets the Claude Messages API. It reuses the optional
-web extra's aiohttp and msgspec; no SDK or new dependencies are added.
+The first live adapter targets the Claude Messages API. It uses aiohttp and
+msgspec, which are installed with Vega-punk.
 
 `anthropic_layer(AnthropicConfig(model=..., api_key=...))` provides the Model
 service. Its Eppect scope owns one HTTP session. Supply the model ID explicitly;
