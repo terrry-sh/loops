@@ -1,0 +1,35 @@
+[project]
+name = "vega-punk"
+version = "0.1.0"
+description = "A minimal, typed Python coding agent built on Eppect"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = ["eppect"]
+
+[project.optional-dependencies]
+web = ["aiohttp>=3.14.5,<4", "msgspec>=0.19,<1"]
+
+[project.scripts]
+vega-punk = "vega_punk.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["mypy>=1.15", "ruff>=0.11"]
+
+[tool.uv.sources]
+eppect = { workspace = true }
+
+[tool.mypy]
+files = ["src"]
+python_version = "3.14"
+strict = true
+disallow_any_explicit = true
+disallow_any_expr = true
+disallow_any_unimported = true
+warn_unreachable = true
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]

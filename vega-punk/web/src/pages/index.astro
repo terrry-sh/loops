@@ -1,0 +1,68 @@
+---
+import "../styles/app.css";
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="Vega-punk, a local workspace for running and observing a typed agent." />
+    <title>Vega-punk · Local agent workspace</title>
+  </head>
+  <body>
+    <div class="workspace">
+      <aside class="sidebar">
+        <a class="wordmark" href="/" aria-label="Vega-punk home"><svg viewBox="0 0 28 28" fill="none" aria-hidden="true"><path d="M3 5h6l5 13 5-13h6L14 27z" fill="currentColor"/></svg>vega-punk<span>LOCAL</span></a>
+        <label class="mobile-session"><span class="sr-only">Session</span><select id="session-picker" aria-label="Switch session"></select></label>
+        <button id="new-session" class="new-session" disabled><span>＋</span> New session</button>
+        <div class="section-label">WORKSPACE</div>
+        <div class="workspace-name"><span class="folder-icon">⌁</span><span id="workspace-label">Connecting…</span></div>
+        <div class="section-label sessions-label">SESSIONS</div>
+        <nav id="sessions" aria-label="Sessions"></nav>
+        <div class="sidebar-bottom"><span class="status-dot" id="connection-dot"></span><span id="connection">Waiting for backend</span><button id="reconnect" aria-label="Reconnect to backend" title="Reconnect">↻</button></div>
+      </aside>
+
+      <main>
+        <header class="topbar"><div class="breadcrumb">Workspace <span>/</span> <strong id="session-title">New session</strong></div><div class="backend-tag"><span class="status-dot"></span>Local backend</div></header>
+        <div id="notice" role="status" aria-live="polite" hidden></div>
+        <div class="session-toolbar"><div><span class="eyebrow">AGENT SESSION</span><h1 id="heading">A little context.<br />A clear next step.</h1></div><div class="session-actions"><div id="run-status" class="run-status">Ready</div><button id="delete-session" type="button" class="delete-session" hidden disabled>Delete session</button></div></div>
+        <section id="conversation" aria-label="Conversation" aria-live="polite" aria-busy="false">
+          <div id="empty-state" class="empty-state">
+            <div class="orbit" aria-hidden="true"><span>✦</span></div>
+            <h2>Start with your workspace.</h2>
+            <p>Give Vega-punk a task. Follow its model requests,<br class="desktop-break" /> tool calls, and results as they happen.</p>
+            <div class="suggestions">
+              <button data-prompt="Read README.md and explain this project." data-file="README.md"><span>↗</span><strong>Understand this project</strong><small>Read the workspace README</small></button>
+              <button data-prompt="Inspect pyproject.toml and summarize the project setup." data-file="pyproject.toml"><span>⌘</span><strong>Explore the setup</strong><small>Inspect the Python configuration</small></button>
+            </div>
+          </div>
+          <div id="messages"></div>
+        </section>
+        <section class="composer-region" aria-label="Task input">
+          <form id="prompt-form">
+            <label for="prompt" class="sr-only">Task for Vega-punk</label>
+            <textarea id="prompt" name="prompt" placeholder="Give Vega-punk a task…" rows="2" maxlength="8000" required disabled></textarea>
+            <details class="task-context"><summary>Task context <span>optional</span></summary><div class="context-fields"><label id="file-context">File to inspect<input id="file-path" value="README.md" maxlength="256" spellcheck="false" /></label><label>Instructions<input id="instructions" placeholder="e.g. Keep the answer concise" maxlength="2000" /></label></div></details>
+            <div class="composer-bottom"><div class="model-label"><span class="model-icon">✦</span><span id="model-name">Connecting…</span><span id="demo-badge" class="demo-badge" hidden>DEMO</span><span id="workspace-policy">Read-only workspace tools</span></div><div class="composer-actions"><span class="keyboard-hint">⌘ / Ctrl ↵ to send</span><button id="cancel-run" type="button" class="cancel-button" hidden>■ Stop</button><button id="send" type="submit" disabled>Run task <span>↑</span></button></div></div>
+          </form>
+          <p id="model-note" class="composer-note">Connect to choose a task.</p>
+        </section>
+      </main>
+      <aside class="activity-panel" aria-label="Run activity">
+        <div class="activity-heading"><h2>Activity</h2><span id="event-count">0 events</span></div>
+        <div class="activity-intro"><span class="tiny-star">✦</span><div><strong>See the work happen</strong><p>Model and tool events appear here during a run.</p></div></div>
+        <ol id="activity"></ol>
+        <div class="runtime-info"><span class="section-label">RUNTIME</span><dl><div><dt>Execution</dt><dd>EffectPy</dd></div><div><dt>Event loop</dt><dd>asyncio / uvloop</dd></div><div><dt>Transport</dt><dd>HTTP + SSE</dd></div></dl><div id="session-storage-note" class="local-note">Session state lives in this backend process.</div></div>
+      </aside>
+    </div>
+    <dialog id="connect-dialog"><form id="connect-form"><span class="eyebrow">LOCAL CONNECTION</span><h2>Connect to your backend</h2><p>Paste the access token printed when you started Vega-punk. It stays in this tab.</p><label for="access-token">Access token</label><input id="access-token" type="password" autocomplete="off" required /><p id="connect-error" role="alert"></p><button type="submit">Connect <span>→</span></button></form></dialog>
+    <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-description delete-target"><form id="delete-form">
+      <h2 id="delete-heading">Delete this session?</h2>
+      <p id="delete-target"></p>
+      <p id="delete-description">This permanently removes the session's conversation, runs, and tool results from Vega-punk. Workspace files stay unchanged.</p>
+      <div class="dialog-actions"><button id="keep-session" type="button" autofocus>Keep session</button><button id="confirm-delete" type="submit">Delete session</button></div>
+    </form></dialog>
+    <script>import "../client/app.ts";</script>
+  </body>
+</html>

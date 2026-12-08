@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "eppect"
+version = "0.0.1"
+description = "Typed effects, structured concurrency, and resource scopes for Python"
+readme = "README.md"
+requires-python = ">=3.13"
+
+[tool.maturin]
+module-name = "eppect._native"
+python-source = "src"
+manifest-path = "native/Cargo.toml"
+
+[tool.pyright]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+reportPrivateUsage = false
+# Pyright infers an Unknown send type for unannotated generator bodies.
+# Missing parameter annotations and inferred A/E/R are still checked.
+reportUnknownParameterType = false
+include = ["src"]
+venvPath = ".."
+venv = ".venv"

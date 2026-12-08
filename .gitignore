@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Vega-punk browser build
+node_modules/
+.astro/
+
+# Local environment overrides
+.env.*
+!.env.example

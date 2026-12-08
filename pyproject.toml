@@ -1,0 +1,2 @@
+[tool.uv.workspace]
+members = ["eppect", "vega-punk"]
