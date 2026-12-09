@@ -35,6 +35,8 @@ from vega_punk.workspace import WorkspacePolicy
 type Launch = Callable[
     [Effect[RunResult, RunError, AgentRequirements]], Fiber[RunResult, RunError]
 ]
+type MutationParams = w.Create | w.Start | w.Cancel | w.Delete
+type MutationResult = w.Created | w.Accepted | w.Cancelled | w.Deleted
 
 
 class ResourceLimit(Exception):
@@ -69,7 +71,7 @@ class Session:
 @dataclass(frozen=True)
 class Mutation:
     fingerprint: bytes
-    result: w.RpcResult
+    result: MutationResult
 
 
 def _messages_with(
@@ -147,6 +149,12 @@ class Controller:
     async def dispatch(self, request: w.RpcRequest) -> w.RpcResult:
         return self.handle(request)
 
+    async def mutate(self, params: MutationParams) -> MutationResult:
+        return self._mutate(params)
+
+    async def snapshots(self) -> tuple[w.Snapshot, ...]:
+        return tuple(session.snapshot for session in self.sessions.values())
+
     def handle(self, request: w.RpcRequest) -> w.RpcResult:
         return self._handle(request)
 
@@ -185,7 +193,7 @@ class Controller:
             case _:
                 raise w.ProtocolError("method_not_found", "Unknown method", -32601)
 
-    def _mutate(self, params: w.Create | w.Start | w.Cancel | w.Delete) -> w.RpcResult:
+    def _mutate(self, params: MutationParams) -> MutationResult:
         if not self.accepting:
             raise w.ProtocolError("unavailable", "Backend is shutting down")
         if params.server_instance_id != self.instance_id:
@@ -209,7 +217,7 @@ class Controller:
                 "resource_exhausted", "Mutation budget reached; restart the backend"
             )
         if isinstance(params, w.Create):
-            result: w.RpcResult = self._create(params)
+            result: MutationResult = self._create(params)
         elif isinstance(params, w.Delete):
             result = self._delete(params)
         elif isinstance(params, w.Start):

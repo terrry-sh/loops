@@ -1,4 +1,4 @@
-"""An explicit offline model for exercising the web controller, not an LLM."""
+"""A scripted offline model for exercising the agent and its frontends."""
 
 import json
 from dataclasses import dataclass
