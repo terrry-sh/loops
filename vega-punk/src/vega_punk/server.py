@@ -9,10 +9,9 @@ import msgspec
 from aiohttp import web
 
 from vega_punk import wire as w
-from vega_punk.anthropic import AnthropicConfig
 from vega_punk.controller import Controller, ResourceLimit
 from vega_punk.file_io import join_owned
-from vega_punk.runtime import open_workspace
+from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
 
@@ -182,7 +181,7 @@ async def serve(
     port: int,
     *,
     token: str | None = None,
-    model_config: AnthropicConfig | None = None,
+    model_config: ModelConfig | None = None,
     policy: WorkspacePolicy = WorkspacePolicy(),
     state_file: Path | None = None,
 ) -> None:

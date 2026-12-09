@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+type Provider = Literal["demo", "anthropic", "copilot"]
+
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:

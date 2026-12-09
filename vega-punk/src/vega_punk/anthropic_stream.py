@@ -1,24 +1,12 @@
 """Bounded Messages SSE decoding composed within the caller's Eppect fiber."""
 
 from dataclasses import dataclass, field
-from typing import Literal, Never
+from typing import Literal
 
 import msgspec
-from aiohttp import ClientError, ClientResponse, ClientTimeout
-from eppect import (
-    Effect,
-    Exit,
-    Scope,
-    acquire_release,
-    fail,
-    from_awaitable,
-    succeed,
-    sync,
-)
+from eppect import fail
 
 from vega_punk.anthropic import (
-    API_VERSION,
-    MAX_BODY,
     AnthropicModel,
     Count,
     Request,
@@ -32,62 +20,9 @@ from vega_punk.anthropic import (
 )
 from vega_punk.domain import ModelError, ModelReply, ModelRequest
 from vega_punk.effects import Gen, fn
+from vega_punk.model_stream import MAX_EVENTS, stream_reply
 from vega_punk.services import TextSink
 from vega_punk.wire import validate_json
-
-MAX_RECORD = 131072
-MAX_EVENTS = 16384
-
-
-@dataclass
-class SseDecoder:
-    buffer: bytes = b""
-    lines: list[bytes] = field(default_factory=list)
-    event: bytes = b"message"
-    record_bytes: int = 0
-    total_bytes: int = 0
-
-    def feed(self, chunk: bytes) -> list[tuple[str, bytes]]:
-        self.total_bytes += len(chunk)
-        if self.total_bytes > MAX_BODY:
-            raise ValueError("Stream exceeds byte budget")
-        self.buffer += chunk
-        frames: list[tuple[str, bytes]] = []
-        while True:
-            positions = [
-                i
-                for separator in (b"\r", b"\n")
-                if (i := self.buffer.find(separator)) >= 0
-            ]
-            if not positions:
-                break
-            index = min(positions)
-            if self.buffer[index:] == b"\r":
-                break
-            width = 2 if self.buffer[index : index + 2] == b"\r\n" else 1
-            line, self.buffer = self.buffer[:index], self.buffer[index + width :]
-            self.record_bytes += len(line) + width
-            if self.record_bytes > MAX_RECORD:
-                raise ValueError("SSE record exceeds byte budget")
-            if not line:
-                if self.lines:
-                    frames.append((self.event.decode("ascii"), b"\n".join(self.lines)))
-                self.lines.clear()
-                self.event = b"message"
-                self.record_bytes = 0
-            elif not line.startswith(b":"):
-                name, separator, value = line.partition(b":")
-                if not separator:
-                    value = b""
-                if value.startswith(b" "):
-                    value = value[1:]
-                if name == b"event":
-                    self.event = value
-                elif name == b"data":
-                    self.lines.append(value)
-        if self.record_bytes + len(self.buffer) > MAX_RECORD:
-            raise ValueError("SSE record exceeds byte budget")
-        return frames
 
 
 class EventName(msgspec.Struct, frozen=True):
@@ -290,114 +225,28 @@ class Assembler:
         )
 
 
-@dataclass
-class _ResponseSlot:
-    response: ClientResponse | None = None
-
-
+@fn
 def stream_model(
     model: AnthropicModel, request: ModelRequest, on_text: TextSink
-) -> Effect[ModelReply, ModelError, Never]:
-    return _stream_request(model, request, on_text)
-
-
-@fn
-def _stream_request(
-    model: AnthropicModel, request: ModelRequest, on_text: TextSink
 ) -> Gen[ModelReply, ModelError]:
-    slot = _ResponseSlot()
-
-    async def open_response(payload: bytes) -> ClientResponse | ModelError:
-        try:
-            response = await model.session.post(
-                model.endpoint,
-                data=payload,
-                allow_redirects=False,
-                headers={
-                    "x-api-key": model.config.api_key,
-                    "anthropic-version": API_VERSION,
-                    "Content-Type": "application/json",
-                },
-                timeout=ClientTimeout(total=model.config.timeout_seconds),
+    try:
+        encoded = encode_request(model.config, request)
+        payload = msgspec.json.encode(
+            msgspec.structs.replace(
+                msgspec.json.decode(encoded, type=Request), stream=True
             )
-            slot.response = response
-            if response.status != 200 or response.content_type != "text/event-stream":
-                status = response.status
-                response.close()
-                return ModelError(
-                    f"Anthropic stream rejected (HTTP {status}); no retry was attempted"
-                )
-            return response
-        except TimeoutError:
-            return ModelError("Anthropic stream timed out; no retry was attempted")
-        except ClientError:
-            return ModelError(
-                "Anthropic stream connection failed; no retry was attempted"
-            )
-
-    def release(
-        resource: _ResponseSlot, outcome: Exit[object, object]
-    ) -> Effect[None, Never, Never]:
-        def close() -> None:
-            if resource.response is not None:
-                resource.response.close()
-
-        return sync(close)
-
-    @fn
-    def consume(response: ClientResponse | ModelError) -> Gen[ModelReply, ModelError]:
-        if isinstance(response, ModelError):
-            return (yield from fail(response))
-        decoder, assembler = SseDecoder(), Assembler()
-
-        async def read() -> bytes | ModelError:
-            try:
-                return await response.content.read(16384)
-            except TimeoutError:
-                return ModelError("Anthropic stream timed out; no retry was attempted")
-            except ClientError:
-                return ModelError(
-                    "Anthropic stream connection failed; no retry was attempted"
-                )
-
-        while True:
-            chunk = yield from from_awaitable(read)
-            if isinstance(chunk, ModelError):
-                return (yield from fail(chunk))
-            try:
-                if not chunk:
-                    raise ValueError("Unexpected EOF")
-                texts = [
-                    assembler.accept(name, data) for name, data in decoder.feed(chunk)
-                ]
-                reply = assembler.finish() if assembler.done else None
-            except ValueError, UnicodeError, RecursionError, msgspec.DecodeError:
-                return (
-                    yield from fail(
-                        ModelError(
-                            "Invalid, incomplete, or unsupported Anthropic stream"
-                        )
-                    )
-                )
-            # Preserve per-read coalescing and await the sink before the next read.
-            if any(texts):
-                yield from on_text("".join(texts))
-            if reply is not None:
-                return reply
-
-    @fn
-    def start() -> Gen[ModelReply, ModelError, Scope]:
-        try:
-            encoded = encode_request(model.config, request)
-            payload = msgspec.json.encode(
-                msgspec.structs.replace(
-                    msgspec.json.decode(encoded, type=Request), stream=True
-                )
-            )
-        except ValueError, UnicodeError, RecursionError, msgspec.DecodeError:
-            return (yield from fail(ModelError("Invalid or oversized model request")))
-        yield from acquire_release(succeed(slot), release)
-        response = yield from from_awaitable(lambda: open_response(payload))
-        return (yield from consume(response))
-
-    return (yield from start().scoped())
+        )
+    except ValueError, UnicodeError, RecursionError, msgspec.DecodeError:
+        return (yield from fail(ModelError("Invalid or oversized model request")))
+    return (
+        yield from stream_reply(
+            model.session,
+            model.endpoint,
+            payload,
+            model.headers(request),
+            model.config.timeout_seconds,
+            model.provider_name,
+            Assembler(),
+            on_text,
+        )
+    )

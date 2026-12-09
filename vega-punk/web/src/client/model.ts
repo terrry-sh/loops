@@ -1,9 +1,9 @@
 import {array, record, text} from "./protocol.ts";
 
-export interface ModelInfo { provider: "demo" | "anthropic"; model: string; demo: boolean; allowEdits: boolean; allowCommands: boolean }
+export interface ModelInfo { provider: "demo" | "anthropic" | "copilot"; model: string; demo: boolean; allowEdits: boolean; allowCommands: boolean }
 export function modelInfo(value: unknown): ModelInfo {
   const v = record(value), provider = text(v.provider), model = text(v.model);
-  if (provider !== "demo" && provider !== "anthropic") throw new Error("Unsupported model provider");
+  if (provider !== "demo" && provider !== "anthropic" && provider !== "copilot") throw new Error("Unsupported model provider");
   const extensions = array(v.extensions).map(text);
   if (!extensions.includes("vega.run")) throw new Error("Backend lacks run options");
   if (provider === "demo" && !extensions.includes("vega.demo")) throw new Error("Backend lacks demo options");

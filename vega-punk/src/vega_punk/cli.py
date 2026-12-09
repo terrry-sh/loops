@@ -13,9 +13,11 @@ def main() -> None:
     )
     shared = ArgumentParser(add_help=False)
     shared.add_argument("--root", type=Path, default=Path.cwd())
-    shared.add_argument("--provider", choices=("demo", "anthropic"), default="demo")
     shared.add_argument(
-        "--model", help="Explicit Anthropic model ID (or VEGA_PUNK_MODEL)"
+        "--provider", choices=("demo", "anthropic", "copilot"), default="demo"
+    )
+    shared.add_argument(
+        "--model", help="Model ID for the selected provider (or VEGA_PUNK_MODEL)"
     )
     shared.add_argument("--max-tokens", type=int, default=4096)
     shared.add_argument("--model-timeout", type=float, default=120)
@@ -57,6 +59,8 @@ def main() -> None:
         return
 
     from vega_punk.anthropic import AnthropicConfig
+    from vega_punk.copilot import CopilotConfig
+    from vega_punk.runtime import ModelConfig
     from vega_punk.session_store import StoreError
     from vega_punk.workspace import WorkspacePolicy
 
@@ -74,26 +78,38 @@ def main() -> None:
     except ValueError as error:
         parser.error(str(error))
 
-    config: AnthropicConfig | None = None
+    config: ModelConfig | None = None
     provider: str = arguments.provider
     model: str | None = arguments.model
-    if provider == "anthropic":
-        model = (
-            model or os.environ.get("VEGA_PUNK_MODEL") or os.environ.get("VEGA_MODEL")
+    if provider in ("anthropic", "copilot"):
+        model = model or os.environ.get("VEGA_PUNK_MODEL")
+        if provider == "anthropic":
+            model = model or os.environ.get("VEGA_MODEL")
+        key_env = (
+            "ANTHROPIC_API_KEY" if provider == "anthropic" else "COPILOT_GITHUB_TOKEN"
         )
-        key = os.environ.get("ANTHROPIC_API_KEY", "")
+        key = os.environ.get(key_env, "")
         if not model or not key:
             parser.error(
-                "--provider anthropic requires --model (or VEGA_PUNK_MODEL) and ANTHROPIC_API_KEY"
+                f"--provider {provider} requires --model (or VEGA_PUNK_MODEL) and {key_env}"
             )
         max_tokens: int = arguments.max_tokens
         timeout: float = arguments.model_timeout
         try:
-            config = AnthropicConfig(model, key, max_tokens, timeout)
+            if provider == "anthropic":
+                config = AnthropicConfig(model, key, max_tokens, timeout)
+            else:
+                config = CopilotConfig(
+                    model,
+                    key,
+                    max_tokens,
+                    timeout,
+                    github_host=os.environ.get("COPILOT_GITHUB_HOST", "github.com"),
+                )
         except ValueError as error:
             parser.error(str(error))
     elif model is not None:
-        parser.error("--model requires --provider anthropic")
+        parser.error("--model requires --provider anthropic or copilot")
 
     try:
         if command == "tui":

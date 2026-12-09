@@ -14,14 +14,13 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Select, Static, TextArea
 
 from vega_punk import wire as w
-from vega_punk.anthropic import AnthropicConfig
 from vega_punk.controller import (
     Controller,
     MutationParams,
     MutationResult,
     ResourceLimit,
 )
-from vega_punk.runtime import open_workspace
+from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
 # Keep layout whitespace while stripping terminal controls from content.
@@ -332,7 +331,7 @@ class TerminalApp(App[None]):
 async def run_terminal(
     root: Path,
     *,
-    model_config: AnthropicConfig | None = None,
+    model_config: ModelConfig | None = None,
     policy: WorkspacePolicy = WorkspacePolicy(),
     state_file: Path | None = None,
 ) -> None:

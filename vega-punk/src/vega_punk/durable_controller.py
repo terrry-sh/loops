@@ -2,12 +2,13 @@
 
 import asyncio
 from collections.abc import Callable
-from typing import Literal, Never
+from typing import Never
 
 from eppect import Effect, from_awaitable
 
 from vega_punk import wire as w
 from vega_punk.controller import Controller, MutationParams, MutationResult, Session
+from vega_punk.domain import Provider
 from vega_punk.file_io import join_owned
 from vega_punk.services import (
     AgentEvent,
@@ -34,7 +35,7 @@ class DurableController(Controller):
         store: SessionStore,
         *,
         model: str = "scripted-demo",
-        provider: Literal["demo", "anthropic"] = "demo",
+        provider: Provider = "demo",
         policy: WorkspacePolicy = WorkspacePolicy(),
     ) -> None:
         super().__init__(workspace_label, model=model, provider=provider, policy=policy)
@@ -52,7 +53,7 @@ class DurableController(Controller):
         store: SessionStore,
         *,
         model: str = "scripted-demo",
-        provider: Literal["demo", "anthropic"] = "demo",
+        provider: Provider = "demo",
         policy: WorkspacePolicy = WorkspacePolicy(),
     ) -> DurableController:
         try:
