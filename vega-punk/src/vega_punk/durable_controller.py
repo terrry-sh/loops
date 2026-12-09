@@ -7,7 +7,7 @@ from typing import Literal, Never
 from eppect import Effect, from_awaitable
 
 from vega_punk import wire as w
-from vega_punk.controller import Controller, Session
+from vega_punk.controller import Controller, MutationParams, MutationResult, Session
 from vega_punk.file_io import join_owned
 from vega_punk.services import (
     AgentEvent,
@@ -76,25 +76,39 @@ class DurableController(Controller):
         raise RuntimeError("Use await dispatch for a persistent controller")
 
     async def dispatch(self, request: w.RpcRequest) -> w.RpcResult:
-        # The admitted operation is joined even if its HTTP observer disconnects.
+        # Join accepted operations even if their frontend is cancelled.
         return await join_owned(asyncio.create_task(self._request(request)))
 
-    async def _request(self, request: w.RpcRequest) -> w.RpcResult:
+    async def mutate(self, params: MutationParams) -> MutationResult:
+        return await join_owned(
+            asyncio.create_task(
+                self._operate(lambda: self._mutate(params), checkpoint=True)
+            )
+        )
+
+    async def snapshots(self) -> tuple[w.Snapshot, ...]:
         async with self._transactions:
-            if self.storage_status == "failed" and request.method != "initialize":
+            return await super().snapshots()
+
+    async def _request(self, request: w.RpcRequest) -> w.RpcResult:
+        return await self._operate(
+            lambda: self._handle(request),
+            checkpoint=request.method
+            in ("session/create", "session/delete", "run/start", "run/cancel"),
+            allow_failed=request.method == "initialize",
+        )
+
+    async def _operate[T](
+        self, change: Callable[[], T], *, checkpoint: bool, allow_failed: bool = False
+    ) -> T:
+        async with self._transactions:
+            if self.storage_status == "failed" and not allow_failed:
                 raise w.ProtocolError(
                     "storage_unavailable", "Session storage failed; restart the backend"
                 )
-            if request.method in (
-                "session/create",
-                "session/delete",
-                "run/start",
-                "run/cancel",
-            ):
-                return await self._transaction(
-                    lambda: self._handle(request), checkpoint=True
-                )
-            return self._handle(request)
+            if checkpoint:
+                return await self._transaction(change, checkpoint=True)
+            return change()
 
     def emit(self, event: AgentEvent) -> Effect[None, Never, Never]:
         return from_awaitable(

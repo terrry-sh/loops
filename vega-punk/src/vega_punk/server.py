@@ -4,32 +4,16 @@ import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal, Never
 
 import msgspec
 from aiohttp import web
-from eppect import (
-    Effect,
-    Exit,
-    Fiber,
-    Layer,
-    ManagedRuntime,
-    ServiceKey,
-    acquire_release,
-    from_awaitable,
-)
 
 from vega_punk import wire as w
-from vega_punk.anthropic import AnthropicConfig, anthropic_layer
+from vega_punk.anthropic import AnthropicConfig
 from vega_punk.controller import Controller, ResourceLimit
-from vega_punk.demo_model import DemoModel
-from vega_punk.domain import RunError, RunResult
-from vega_punk.durable_controller import DurableController
-from vega_punk.effects import Gen, gen
 from vega_punk.file_io import join_owned
-from vega_punk.services import AgentRequirements, EventsKey, ModelKey, ToolsKey
-from vega_punk.session_store import SessionStore, StoreIdentity
-from vega_punk.workspace import WorkspacePolicy, workspace_tools
+from vega_punk.runtime import open_workspace
+from vega_punk.workspace import WorkspacePolicy
 
 
 def create_app(controller: Controller, token: str, static_dir: Path) -> web.Application:
@@ -192,10 +176,6 @@ def create_app(controller: Controller, token: str, static_dir: Path) -> web.Appl
     return app
 
 
-class HttpKey(ServiceKey[web.AppRunner]):
-    pass
-
-
 async def serve(
     root: Path,
     static_dir: Path,
@@ -210,103 +190,21 @@ async def serve(
         raise ValueError("Astro build missing; run 'just web-build' first")
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
-    root = root.resolve(strict=True)
-    provider: Literal["demo", "anthropic"] = (
-        "anthropic" if model_config is not None else "demo"
-    )
-    model = model_config.model if model_config is not None else "scripted-demo"
-    if state_file is not None:
-        identity = StoreIdentity(
-            workspace_root=str(root), provider=provider, model=model
-        )
-        async with SessionStore(state_file, identity) as store:
-            controller = await DurableController.restore(
-                root.name, store, model=model, provider=provider, policy=policy
-            )
-            await _host(root, static_dir, port, token, model_config, policy, controller)
-    else:
-        await _host(
-            root,
-            static_dir,
-            port,
-            token,
-            model_config,
-            policy,
-            Controller(root.name, model=model, provider=provider, policy=policy),
-        )
-
-
-async def _host(
-    root: Path,
-    static_dir: Path,
-    port: int,
-    token: str | None,
-    model_config: AnthropicConfig | None,
-    policy: WorkspacePolicy,
-    controller: Controller,
-) -> None:
     access_token = token or secrets.token_urlsafe(32)
-    active_runner: web.AppRunner | None = None
-    registry = workspace_tools(root, policy)
-
-    async def start() -> web.AppRunner:
-        nonlocal active_runner
+    async with open_workspace(
+        root, model_config=model_config, policy=policy, state_file=state_file
+    ) as controller:
         runner = web.AppRunner(
             create_app(controller, access_token, static_dir), shutdown_timeout=2
         )
-        active_runner = runner
         try:
             await runner.setup()
             await web.TCPSite(runner, "127.0.0.1", port).start()
-        except BaseException:
-            await runner.cleanup()
-            raise
-        print(
-            f"Vega-punk: http://127.0.0.1:{port}\nAccess token: {access_token}\nModel: {controller.provider}/{controller.model}\nTools: {controller.execution_policy}\nSessions: {controller.storage_status}",
-            flush=True,
-        )
-        return runner
-
-    def release(
-        runner: web.AppRunner, outcome: Exit[object, object]
-    ) -> Effect[None, Never, Never]:
-        return from_awaitable(runner.cleanup)
-
-    async def wait() -> None:
-        await asyncio.Event().wait()
-
-    model_layer = (
-        anthropic_layer(model_config)
-        if model_config is not None
-        else Layer.succeed(ModelKey, DemoModel())
-    )
-    resources = (
-        model_layer.merge(Layer.succeed(ToolsKey, registry))
-        .merge(Layer.succeed(EventsKey, controller))
-        .merge(Layer.effect(HttpKey, acquire_release(from_awaitable(start), release)))
-    )
-    async with ManagedRuntime.make(resources) as runtime:
-
-        def launch(
-            program: Effect[RunResult, RunError, AgentRequirements],
-        ) -> Fiber[RunResult, RunError]:
-            return runtime.run_fork(program)
-
-        def interrupt(root_fiber: Fiber[RunResult, RunError]) -> None:
-            runtime.run_fork(root_fiber.interrupt())
-
-        controller.launch, controller.interrupt = launch, interrupt
-
-        @gen
-        def lifetime() -> Gen[None, Never, HttpKey]:
-            yield from HttpKey.read()
-            yield from from_awaitable(wait)
-
-        try:
-            await runtime.run_promise(lifetime)
+            print(
+                f"Vega-punk: http://127.0.0.1:{port}\nAccess token: {access_token}\nModel: {controller.provider}/{controller.model}\nTools: {controller.execution_policy}\nSessions: {controller.storage_status}",
+                flush=True,
+            )
+            await asyncio.Event().wait()
         finally:
-            # Stop HTTP admissions before runtime disposal interrupts agent roots.
-            # The outer store remains open while their terminal events are saved.
             controller.close()
-            if active_runner is not None:
-                await join_owned(asyncio.create_task(active_runner.cleanup()))
+            await join_owned(asyncio.create_task(runner.cleanup()))

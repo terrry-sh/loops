@@ -1,16 +1,32 @@
 # Vega-punk
 
 Vega-punk runs model and tool requests in an Eppect-managed workspace. Use the
-Python package `vega_punk` to embed the headless agent, or run the `vega-punk`
-command to host the local web controller. The workspace resolves Eppect from
-`../eppect`.
+Python package `vega_punk` to embed the headless agent, `vega-punk tui` to work
+in a terminal, or `vega-punk serve` to host the web frontend. The workspace
+resolves Eppect from `../eppect`.
 
 Follow the [workspace setup](../README.md#run-vega-punk) for the browser build.
 Run `uv run --locked --package vega-punk vega-punk --help` from the repository
 root to see CLI options.
 
-The loopback server defaults to a scripted demo and read-only file tools. For a
-live model, export `ANTHROPIC_API_KEY`, then run from the repository root:
+## Terminal frontend
+
+```sh
+uv run --locked --package vega-punk vega-punk tui --root /path/to/workspace
+```
+
+The TUI calls Vega-punk's session controller directly in the same Python process.
+It displays streamed replies, tool results, and run status. Press **Ctrl+S** to
+send a prompt, **Enter** to insert a newline, **Esc** to cancel the selected
+session's run, **Ctrl+N** to start a new session, and **Ctrl+Q** to quit. Use the
+session picker to reopen conversations. Add `--state-file /path/to/sessions.json`
+to save and reopen sessions across launches.
+
+## Models and tools
+
+Both frontends default to the scripted demo and read-only file tools. For a live
+model, export `ANTHROPIC_API_KEY` and pass `--provider anthropic --model YOUR_MODEL_ID`.
+For example, launch the web frontend from the repository root with this command.
 
 ```sh
 just serve --provider anthropic --model YOUR_MODEL_ID --root /path/to/workspace
