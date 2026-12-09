@@ -49,7 +49,7 @@ after owned cleanup. Its partial text stays visible, but the incomplete run is
 excluded from subsequent model context. Completed streamed text must match the
 final ModelReply before any tools can execute.
 
-Initialization advertises text_deltas for Anthropic; demo mode stays complete-only.
+Initialization advertises `text_deltas` for Anthropic and GitHub Copilot.
 The full-snapshot notification extension and bounded subscriber queues remain in
 use. Slow observers reconnect for fresh state instead of delaying provider work.
 

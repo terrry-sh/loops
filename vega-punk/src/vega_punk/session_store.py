@@ -15,6 +15,7 @@ from vega_punk import wire as w
 from vega_punk.domain import (
     AssistantMessage,
     Message,
+    Provider,
     ToolCall,
     ToolResult,
     UserMessage,
@@ -32,10 +33,11 @@ class Record(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=Tr
     pass
 
 
-class StoreIdentity(Record, frozen=True, kw_only=True):
+class StoreIdentity(Record, frozen=True, kw_only=True, omit_defaults=True):
     workspace_root: str
-    provider: Literal["demo", "anthropic"]
+    provider: Provider
     model: str
+    github_host: str | None = None
 
 
 class SavedCall(Record, frozen=True, kw_only=True):
@@ -365,7 +367,7 @@ class SessionStore:
             checkpoint = msgspec.json.decode(data, type=Checkpoint)
             if checkpoint.identity != self.identity:
                 raise StoreError(
-                    "Checkpoint belongs to a different workspace, provider, or model"
+                    "Checkpoint belongs to a different workspace, provider, model, or GitHub host"
                 )
             self._validate(checkpoint.sessions)
             self.sessions = checkpoint.sessions

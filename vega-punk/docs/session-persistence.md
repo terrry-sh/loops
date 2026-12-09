@@ -23,7 +23,8 @@ Format version 1 validates history against completed text/tool projections;
 future opaque provider continuation data requires an explicit format evolution.
 
 A checkpoint is bound to the canonical workspace path, provider, and explicit
-model ID. A mismatch, unsupported version, corrupt JSON, duplicate keys, invalid
+model ID. Copilot checkpoints also bind to the GitHub account host. A mismatch,
+unsupported version, corrupt JSON, duplicate keys, invalid
 references/history, or exceeded bounds fails instead of silently dropping data.
 Limits remain 16 sessions, 32 runs/session, 512 KiB snapshots, and 32 MiB for the
 whole checkpoint.

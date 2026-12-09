@@ -55,8 +55,9 @@ The **scripted demo model is not an LLM**. It reads the file selected under
 Task context (README.md by default) and returns its contents. It does not interpret
 arbitrary tasks. This makes the controller and tool path reproducible without API
 credentials. For live tasks, use `just serve --provider anthropic --model YOUR_MODEL_ID`
-with ANTHROPIC_API_KEY set in the backend environment; see [the adapter guide](anthropic.md).
-Live tasks send prompts, history, and tool results to Anthropic.
+with `ANTHROPIC_API_KEY`, or `just serve --provider copilot --model YOUR_MODEL_ID`
+with `COPILOT_GITHUB_TOKEN`. See [model setup](../README.md#models-and-tools).
+Live tasks send prompts, history, and tool results to the selected provider.
 
 ## Protocol implementation
 
@@ -83,7 +84,7 @@ legacy demo instructions (demo mode only); `vega.run` carries ordinary instructi
 `vega.snapshot_notifications` includes a full authoritative snapshot
 with each event. The client replaces its projection from that snapshot. Individual
 event data still carries run/message/tool updates. Complete text messages are
-supported; text_deltas is true for Anthropic and false for the demo.
+supported. Anthropic and GitHub Copilot advertise `text_deltas`.
 Approvals are false. durable_sessions is true only with --state-file;
 storage_status is memory, ready, or failed. A failed store makes /healthz return 503
 and stops new work. Streamed messages retain partial text

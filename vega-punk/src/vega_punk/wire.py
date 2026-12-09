@@ -6,6 +6,8 @@ from typing import Annotated, Literal, cast
 
 import msgspec
 
+from vega_punk.domain import Provider
+
 type Id = Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 type Seq = Annotated[int, msgspec.Meta(ge=0, le=9007199254740991)]
 type Prompt = Annotated[str, msgspec.Meta(min_length=1, max_length=8000)]
@@ -213,7 +215,7 @@ class Initialized(Record, frozen=True, kw_only=True):
     limits: Limits
     workspaces: tuple[Workspace, ...]
     model: str = "scripted-demo"
-    provider: Literal["demo", "anthropic"] = "demo"
+    provider: Provider = "demo"
     execution_policy: Literal["read_only", "workspace_edits", "host_commands"] = (
         "read_only"
     )

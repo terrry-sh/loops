@@ -1,6 +1,7 @@
 """Text and client-tool Messages adapter; no SDK, retries, or hidden task roots."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Literal, Never
 
@@ -206,8 +207,21 @@ def _usage(value: Usage) -> ModelUsage:
 class AnthropicModel:
     session: ClientSession = field(repr=False)
     config: AnthropicConfig
-    # Injection seam for local contract tests; CLI always uses the official endpoint.
+    # Defaults to Anthropic; Copilot supplies its own Messages endpoint and headers.
     endpoint: str = ENDPOINT
+    provider_name: str = "Anthropic"
+    request_headers: Callable[[ModelRequest], dict[str, str]] | None = field(
+        default=None, repr=False
+    )
+
+    def headers(self, request: ModelRequest) -> dict[str, str]:
+        if self.request_headers is not None:
+            return self.request_headers(request)
+        return {
+            "x-api-key": self.config.api_key,
+            "anthropic-version": API_VERSION,
+            "Content-Type": "application/json",
+        }
 
     def stream(
         self, request: ModelRequest, on_text: TextSink
@@ -233,31 +247,35 @@ class AnthropicModel:
                 self.endpoint,
                 data=payload,
                 allow_redirects=False,
-                headers={
-                    "x-api-key": self.config.api_key,
-                    "anthropic-version": API_VERSION,
-                    "Content-Type": "application/json",
-                },
+                headers=self.headers(request),
                 timeout=ClientTimeout(total=self.config.timeout_seconds),
             ) as response:
                 if response.status != 200:
                     # Provider bodies and exception text can contain secrets or workspace data.
                     return ModelError(
-                        f"Anthropic request failed (HTTP {response.status}); no retry was attempted"
+                        f"{self.provider_name} request failed (HTTP {response.status}); no retry was attempted"
                     )
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     body.extend(chunk)
                     if len(body) > MAX_BODY:
-                        return ModelError("Anthropic response exceeds 2 MiB")
+                        return ModelError(
+                            f"{self.provider_name} response exceeds 2 MiB"
+                        )
                 try:
                     return decode_response(bytes(body))
                 except ValueError, UnicodeError, RecursionError, msgspec.DecodeError:
-                    return ModelError("Invalid or unsupported Anthropic response")
+                    return ModelError(
+                        f"Invalid or unsupported {self.provider_name} response"
+                    )
         except TimeoutError:
-            return ModelError("Anthropic request timed out; no retry was attempted")
+            return ModelError(
+                f"{self.provider_name} request timed out; no retry was attempted"
+            )
         except ClientError:
-            return ModelError("Anthropic connection failed; no retry was attempted")
+            return ModelError(
+                f"{self.provider_name} connection failed; no retry was attempted"
+            )
 
 
 def anthropic_layer(config: AnthropicConfig) -> Layer[ModelKey, Never, Never]:

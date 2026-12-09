@@ -15,6 +15,7 @@ from vega_punk.domain import (
     IncompleteResponse,
     Message,
     ModelError,
+    Provider,
     RequestLimitReached,
     RunError,
     RunRequest,
@@ -91,7 +92,7 @@ class Controller:
         workspace_label: str,
         *,
         model: str = "scripted-demo",
-        provider: Literal["demo", "anthropic"] = "demo",
+        provider: Provider = "demo",
         policy: WorkspacePolicy = WorkspacePolicy(),
     ) -> None:
         self.instance_id = uuid4().hex
@@ -137,7 +138,7 @@ class Controller:
             + (("vega.demo",) if self.provider == "demo" else ()),
             storage_status=self.storage_status,
             capabilities=w.Capabilities(
-                text_deltas=self.provider == "anthropic",
+                text_deltas=self.provider != "demo",
                 durable_sessions=self.durable_sessions,
             ),
             limits=w.Limits(),
