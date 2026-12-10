@@ -64,13 +64,13 @@ security sandbox against concurrent filesystem changes.
 
 ## Deliberate limits
 
-The [local Astro controller](local-web.md) adds HTTP/SSE, process-local sessions, and opt-in
-[session persistence](session-persistence.md).
+The [local Astro controller](local-web.md) adds HTTP/SSE and
+[saved sessions with paged run history](session-persistence.md).
 The [Anthropic adapter](anthropic.md) adds complete and streamed text/client-tool responses.
 See [streaming semantics](streaming.md) for partial-message behavior.
 The [workspace edit tools](workspace-edits.md) add exact edits and new-file creation
-behind an explicit server policy. [Command execution](commands.md) adds opt-in
-host commands with bounded output and joined process cleanup. There is no
+behind an explicit server policy. [Command execution](commands.md) provides
+Bash and argv tools with bounded output and joined process cleanup. There is no
 per-action approval policy or lossless provider continuation representation yet.
 The core depends on Eppect. `vega-punk serve` hosts the built web controller,
 and the Python package includes `py.typed` for type checkers. Future adapters with reasoning or server tools must introduce required continuation

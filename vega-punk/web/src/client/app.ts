@@ -1,10 +1,11 @@
 import {storageInfo, restartNotice} from "./recovery.ts";
-import {deleteSession, sessionList, supportsSessionDelete} from "./sessions.ts";
+import {deleteSession, listSessions, supportsSessionDelete} from "./sessions.ts";
 import {fileReceipt} from "./files.ts";
 import {modelInfo, runExtensions} from "./model.ts";
+import {RequestInspector} from "./request-inspector.ts";
 import type {ModelInfo} from "./model.ts";
-import {Api, RpcError, array, consumeSse, notification, record, snapshot, text} from "./protocol.ts";
-import type {Snapshot, Summary, Tool} from "./protocol.ts";
+import {Api, RpcError, array, consumeSse, historyPage, notification, record, snapshot, text} from "./protocol.ts";
+import type {ArchivedRun, Snapshot, Summary, Tool} from "./protocol.ts";
 
 function element<T extends HTMLElement>(id: string, kind: {new(): T}): T {
   const value = document.getElementById(id);
@@ -12,15 +13,38 @@ function element<T extends HTMLElement>(id: string, kind: {new(): T}): T {
   return value;
 }
 const prompt = element("prompt", HTMLTextAreaElement), send = element("send", HTMLButtonElement);
+const sendLabel = element("send-label", HTMLSpanElement);
+const queueButton = element("queue-follow-up", HTMLButtonElement);
+const resumeQueue = element("resume-follow-ups", HTMLButtonElement);
+const followUps = element("follow-ups", HTMLElement);
+const followUpList = element("follow-up-list", HTMLOListElement);
 const stop = element("cancel-run", HTMLButtonElement), newSession = element("new-session", HTMLButtonElement);
 const dialog = element("connect-dialog", HTMLDialogElement), form = element("prompt-form", HTMLFormElement);
+const questionForm = element("question-form", HTMLFormElement);
+const questionAnswer = element("question-answer", HTMLTextAreaElement);
+const answerButton = element("answer-question", HTMLButtonElement);
+const questionOptions = element("question-options", HTMLDivElement);
 const removeSession = element("delete-session", HTMLButtonElement), deleteDialog = element("delete-dialog", HTMLDialogElement);
 const confirmDelete = element("confirm-delete", HTMLButtonElement);
+const sessionSearch = element("session-search", HTMLInputElement);
+const openHistory = element("open-history", HTMLButtonElement);
+const historyDialog = element("history-dialog", HTMLDialogElement);
+const historyOlder = element("history-older", HTMLButtonElement);
+const historyNewer = element("history-newer", HTMLButtonElement);
+const inspector = new RequestInspector({
+  dialog: element("request-dialog", HTMLDialogElement), body: element("request-body", HTMLDivElement),
+  status: element("request-status", HTMLParagraphElement), earlier: element("request-earlier", HTMLButtonElement),
+  later: element("request-later", HTMLButtonElement), latest: element("request-latest", HTMLButtonElement),
+});
+let historyNavigation: {sessionId: string; last: number; ordinal: number} | null = null;
 let deleteTarget: {snapshot: Snapshot; instance: string} | null = null;
-let canDelete = false;
+let canDelete = false, canSteer = false, canInspect = false;
+let canQueue = false, canFork = false, canExport = false;
 let model: ModelInfo | null = null;
 let api: Api | null = null, instance = "", current: Snapshot | null = null, sessions: Summary[] = [];
 let observation: AbortController | null = null, subscription = "", generation = 0, submitting = false, online = false;
+let displayedQuestion: string | null = null;
+let displayedQueue = "";
 
 function stored(key: string, value?: string): string {
   try { if (value !== undefined) sessionStorage.setItem(key, value); return sessionStorage.getItem(key) ?? ""; }
@@ -37,35 +61,104 @@ function connection(connected: boolean, label: string): void {
 }
 function controls(): void {
   const active = current?.active_run_id !== null && current !== null;
-  prompt.disabled = !online || !current || active || submitting;
-  send.disabled = !online || !current || active || submitting;
+  const question = current?.question ?? null;
+  const steerable = canSteer && current?.runs.at(-1)?.status === "running";
+  prompt.disabled = send.disabled = !online || !current || submitting || question !== null || (active && !steerable);
+  prompt.hidden = send.hidden = question !== null;
+  queueButton.hidden = !canQueue || !active || question !== null;
+  queueButton.disabled = !online || submitting || current?.runs.at(-1)?.status !== "running";
+  sendLabel.textContent = active && canSteer ? "Steer" : "Run task";
+  prompt.placeholder = active && canSteer ? "Guide the current run…" : "Give Vega-punk a task…";
   newSession.disabled = !online || submitting;
   removeSession.hidden = !canDelete;
   removeSession.disabled = !online || !current || active || submitting;
+  openHistory.hidden = !current?.archived_runs;
+  openHistory.disabled = !online || submitting;
   removeSession.title = active ? "Stop the run and wait for cleanup before deleting" : "Delete this session's history";
   confirmDelete.disabled = !online || submitting || !deleteTarget || deleteTarget.instance !== instance ||
     (current?.session_id === deleteTarget.snapshot.session_id && active);
   element("session-picker", HTMLSelectElement).disabled = !online || submitting;
+  sessionSearch.disabled = !online || sessions.length === 0;
   element("reconnect", HTMLButtonElement).disabled = submitting;
   document.querySelectorAll<HTMLButtonElement>(".session-button").forEach(button => { button.disabled = !online || submitting; });
   stop.hidden = !active;
   stop.disabled = !online || current?.runs.at(-1)?.status === "cancelling";
+  questionForm.hidden = question === null;
+  const questionId = question?.question_id ?? null;
+  if (displayedQuestion !== questionId) {
+    displayedQuestion = questionId;
+    questionAnswer.value = "";
+    element("question-text", HTMLParagraphElement).textContent = question?.question ?? "";
+    questionOptions.replaceChildren(...(question?.options ?? []).map(option => {
+      const button = item("button", "", option);
+      button.type = "button";
+      button.addEventListener("click", () => {questionAnswer.value = option; questionAnswer.focus();});
+      return button;
+    }));
+  }
+  questionAnswer.disabled = answerButton.disabled = !online || submitting || question === null;
+  for (const option of questionOptions.querySelectorAll("button")) option.disabled = answerButton.disabled;
   element("conversation", HTMLElement).setAttribute("aria-busy", String(active));
+  renderFollowUps();
 }
 function item<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", content = ""): HTMLElementTagNameMap[K] {
   const value = document.createElement(tag); value.className = className; value.textContent = content; return value;
 }
+function renderFollowUps(): void {
+  const entries = current?.follow_ups ?? [];
+  followUps.hidden = !canQueue || entries.length === 0;
+  element("follow-up-heading", HTMLElement).textContent = current?.follow_ups_paused ? "Paused follow-ups" : "Queued follow-ups";
+  resumeQueue.hidden = !current?.follow_ups_paused || current.active_run_id !== null;
+  resumeQueue.disabled = !online || submitting;
+  const key = JSON.stringify([current?.session_id, entries]);
+  if (key !== displayedQueue) {
+    displayedQueue = key;
+    followUpList.replaceChildren(...entries.map(entry => {
+      const row = item("li");
+      const preview = entry.text.trim().replace(/\s+/g, " ");
+      row.append(item("span", "", preview.length > 160 ? preview.slice(0, 157) + "…" : preview));
+      const remove = item("button", "", "Remove");
+      remove.type = "button";
+      remove.setAttribute("aria-label", "Remove follow-up " + preview.slice(0, 60));
+      remove.addEventListener("click", () => {void updateFollowUps("remove", entry.follow_up_id);});
+      row.append(remove);
+      return row;
+    }));
+  }
+  for (const button of followUpList.querySelectorAll("button")) button.disabled = !online || submitting;
+}
+
+async function updateFollowUps(action: "remove" | "resume", followUpId: string): Promise<void> {
+  if (!api || !current || !online || submitting) return;
+  const identity = current.session_id;
+  submitting = true; controls(); notice("");
+  try {
+    await api.rpc("session/follow_ups", {
+      server_instance_id: instance, mutation_id: crypto.randomUUID(), session_id: identity,
+      action, follow_up_id: followUpId,
+    });
+  } catch (error) {
+    notice(error instanceof Error ? error.message : "Cannot update the queue");
+    void select(identity);
+  } finally {
+    submitting = false; controls();
+  }
+}
 function renderSessions(): void {
   const nav = element("sessions", HTMLElement); nav.replaceChildren();
   const picker = element("session-picker", HTMLSelectElement); picker.replaceChildren();
+  const query = sessionSearch.value.trim().toLocaleLowerCase();
   for (const session of sessions) {
-    const button = item("button", "session-button" + (current?.session_id === session.session_id ? " selected" : ""), session.title);
-    button.title = session.title; button.disabled = !online || submitting;
-    button.addEventListener("click", () => { void select(session.session_id); });
-    nav.append(button);
+    if (session.title.toLocaleLowerCase().includes(query)) {
+      const button = item("button", "session-button" + (current?.session_id === session.session_id ? " selected" : ""), session.title);
+      button.title = session.title; button.disabled = !online || submitting;
+      button.addEventListener("click", () => { void select(session.session_id); });
+      nav.append(button);
+    }
     const option = item("option", "", session.title); option.value = session.session_id;
     option.selected = current?.session_id === session.session_id; picker.append(option);
   }
+  if (query && !nav.childElementCount) nav.append(item("p", "local-note", "No matching sessions."));
 }
 function toolCard(tool: Tool): HTMLDetailsElement {
   const card = item("details", "tool-card"); card.dataset.toolId = tool.tool_call_id;
@@ -81,6 +174,130 @@ function toolCard(tool: Tool): HTMLDetailsElement {
   } else if (tool.output || tool.error) card.append(item("pre", "", tool.output ?? tool.error ?? ""));
   return card;
 }
+function renderTranscript(messages: HTMLDivElement, view: Snapshot | ArchivedRun, sessionId: string): void {
+  const opened = new Set(Array.from(messages.querySelectorAll<HTMLDetailsElement>("details[open]")).map(card => card.dataset.toolId));
+  messages.replaceChildren();
+  for (const [index, message] of view.messages.entries()) {
+    const article = item("article", "message " + message.role);
+    const label = item("div", "message-label");
+    label.append(item("span", "avatar", message.role === "user" ? "Y" : "✦"),
+      item("span", "", message.role === "user" ? "You" : "Vega-punk"));
+    if (message.status !== "complete") label.append(item("span", "message-state", message.status));
+    if (view.messages[index - 1]?.run_id !== message.run_id) {
+      const actions = item("div", "run-actions");
+      if (canInspect) {
+        const inspect = item("button", "inspect-request", "Inspect request");
+        inspect.type = "button";
+        inspect.addEventListener("click", () => { if (api) inspector.open(api, sessionId, message.run_id); });
+        actions.append(inspect);
+      }
+      const ordinal = "runs" in view
+        ? view.archived_runs + view.runs.findIndex(run => run.run_id === message.run_id) + 1
+        : view.ordinal;
+      if (!("active_run_id" in view) || view.active_run_id !== message.run_id) {
+        if (canFork) {
+          const fork = item("button", "inspect-request", "Fork here");
+          fork.type = "button";
+          fork.addEventListener("click", () => {void forkSession(sessionId, ordinal);});
+          actions.append(fork);
+        }
+        if (canExport) {
+          const download = item("button", "inspect-request", "Export through here");
+          download.type = "button";
+          download.addEventListener("click", () => {void exportSession(sessionId, ordinal);});
+          actions.append(download);
+        }
+      }
+      if (actions.childElementCount) label.append(actions);
+    }
+    article.append(label);
+    for (const part of message.parts) {
+      if (part.type === "text") article.append(item("div", "message-content", part.text));
+      else {
+        const tool = view.tools.find(value => value.tool_call_id === part.tool_call_id);
+        if (tool) { const card = toolCard(tool); card.open = opened.has(tool.tool_call_id); article.append(card); }
+      }
+    }
+    messages.append(article);
+    if (view.messages[index + 1]?.run_id !== message.run_id) {
+      for (const steer of view.steering.filter(item => item.run_id === message.run_id)) {
+        const card = item("article", "message user");
+        const steerLabel = item("div", "message-label");
+        steerLabel.append(item("span", "avatar", "Y"), item("span", "", "Steering"),
+          item("span", "message-state", steer.status === "pending" ? "Waiting for next model request" : "Not delivered"));
+        card.append(steerLabel, item("div", "message-content", steer.text));
+        messages.append(card);
+      }
+    }
+  }
+}
+
+async function forkSession(sessionId: string, through: number): Promise<void> {
+  if (!api || !online || submitting) return;
+  submitting = true; controls(); notice("");
+  try {
+    const result = record(await api.rpc("session/fork", {
+      server_instance_id: instance, mutation_id: crypto.randomUUID(), session_id: sessionId, through,
+    }));
+    const identity = text(result.session_id);
+    const title = sessions.find(session => session.session_id === sessionId)?.title ?? "Session";
+    sessions.push({session_id: identity, title: title.slice(0, 51) + " (fork)"});
+    historyDialog.close();
+    void select(identity);
+  } catch (error) {
+    notice(error instanceof Error ? error.message : "Cannot fork this session");
+  } finally {
+    submitting = false; controls();
+  }
+}
+
+async function exportSession(sessionId: string, through: number): Promise<void> {
+  if (!api || !online) return;
+  try {
+    const blob = await api.exportSession(sessionId, through);
+    const url = URL.createObjectURL(blob);
+    const link = item("a");
+    link.href = url;
+    link.download = "vega-" + sessionId.slice(0, 8) + "-run-" + through + ".jsonl";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+  } catch (error) {
+    notice(error instanceof Error ? error.message : "Cannot export this session");
+  }
+}
+
+async function showArchivedRun(ordinal: number): Promise<void> {
+  const navigation = historyNavigation;
+  if (!api || !navigation) return;
+  const status = element("history-status", HTMLParagraphElement);
+  const body = element("history-messages", HTMLDivElement);
+  historyOlder.disabled = historyNewer.disabled = true;
+  status.textContent = "Loading archived run…";
+  try {
+    const page = historyPage(await api.rpc("session/history", {
+      session_id: navigation.sessionId, before: ordinal + 1,
+    }));
+    if (historyNavigation !== navigation || !historyDialog.open) return;
+    if (!page.entry) {
+      body.replaceChildren();
+      status.textContent = "No archived runs.";
+      return;
+    }
+    navigation.ordinal = page.entry.ordinal;
+    status.textContent = "Archived run " + navigation.ordinal + " of " + navigation.last + " · " + page.entry.run.status;
+    renderTranscript(body, page.entry, navigation.sessionId);
+    if (page.entry.run.error) body.append(item("p", "message-content", page.entry.run.error));
+    body.scrollTop = 0;
+    historyOlder.disabled = page.next_before === null;
+    historyNewer.disabled = navigation.ordinal >= navigation.last;
+  } catch (error) {
+    if (historyNavigation !== navigation || !historyDialog.open) return;
+    status.textContent = error instanceof Error ? error.message : "Cannot load archived run.";
+    historyOlder.disabled = navigation.ordinal <= 1;
+    historyNewer.disabled = navigation.ordinal >= navigation.last;
+  }
+}
+
 function render(): void {
   if (!current) return;
   const view = current;
@@ -92,25 +309,7 @@ function render(): void {
   status.textContent = latest?.status ?? "Ready";
   status.dataset.active = String(!!view.active_run_id);
   element("empty-state", HTMLDivElement).hidden = view.messages.length > 0;
-  const messages = element("messages", HTMLDivElement);
-  const opened = new Set(Array.from(messages.querySelectorAll<HTMLDetailsElement>("details[open]")).map(card => card.dataset.toolId));
-  messages.replaceChildren();
-  for (const message of view.messages) {
-    const article = item("article", "message " + message.role);
-    const label = item("div", "message-label");
-    label.append(item("span", "avatar", message.role === "user" ? "Y" : "✦"),
-      item("span", "", message.role === "user" ? "You" : "Vega-punk"));
-    if (message.status !== "complete") label.append(item("span", "message-state", message.status));
-    article.append(label);
-    for (const part of message.parts) {
-      if (part.type === "text") article.append(item("div", "message-content", part.text));
-      else {
-        const tool = view.tools.find(value => value.tool_call_id === part.tool_call_id);
-        if (tool) { const card = toolCard(tool); card.open = opened.has(tool.tool_call_id); article.append(card); }
-      }
-    }
-    messages.append(article);
-  }
+  renderTranscript(element("messages", HTMLDivElement), view, view.session_id);
   const activity = element("activity", HTMLOListElement); activity.replaceChildren();
   for (const run of view.runs) {
     const started = item("li", "", "Run accepted"); started.append(item("small", "", run.run_id.slice(0, 8))); activity.append(started);
@@ -133,13 +332,18 @@ function render(): void {
   }
   element("event-count", HTMLSpanElement).textContent = view.seq + " events";
   const own = sessions.find(session => session.session_id === view.session_id);
-  if (own) own.title = view.title;
-  renderSessions(); controls();
+  if (own && own.title !== view.title) {
+    own.title = view.title;
+    renderSessions();
+  }
+  controls();
   if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
 }
 let renderFrame = 0;
 function accept(value: Snapshot): void {
+  const switched = current?.session_id !== value.session_id;
   current = value; stored("vega-session", value.session_id); controls();
+  if (switched) renderSessions();
   if (!renderFrame) renderFrame = requestAnimationFrame(() => {renderFrame = 0; render();});
 }
 function stopObserving(): void {
@@ -205,10 +409,16 @@ async function connect(token: string): Promise<void> {
   try {
     const initialized = record(await candidate.rpc("initialize", {supported_versions: [1], client: {name: "vega-punk-web", version: "0.1.0"}}));
     if (initialized.protocol_version !== 1) throw new Error("Unsupported protocol version");
-    if (!array(initialized.extensions).map(text).includes("vega.snapshot_notifications")) throw new Error("Backend does not support snapshot notifications");
+    const extensions = array(initialized.extensions).map(text);
+    if (!extensions.includes("vega.snapshot_notifications")) throw new Error("Backend does not support snapshot notifications");
     const storage = storageInfo(initialized);
     element("session-storage-note", HTMLDivElement).textContent = storage.note;
     canDelete = supportsSessionDelete(initialized);
+    canSteer = extensions.includes("vega.run_steer");
+    canInspect = extensions.includes("vega.run_inspection");
+    canQueue = extensions.includes("vega.follow_ups");
+    canFork = extensions.includes("vega.session_fork");
+    canExport = extensions.includes("vega.session_export");
     model = modelInfo(initialized);
     element("model-name", HTMLSpanElement).textContent = model.demo ? "Scripted model" : model.model;
     element("demo-badge", HTMLSpanElement).hidden = !model.demo;
@@ -227,9 +437,9 @@ async function connect(token: string): Promise<void> {
     stored("vega-token", token); stored("vega-instance", instance);
     const workspace = record(array(initialized.workspaces)[0]);
     element("workspace-label", HTMLSpanElement).textContent = text(workspace.label);
-    sessions = sessionList(await api.rpc("session/list", {}));
+    sessions = await listSessions(api);
     dialog.close(); connection(true, "Backend connected");
-    const saved = stored("vega-session"), selected = sessions.find(session => session.session_id === saved) ?? sessions[0];
+    const saved = stored("vega-session"), selected = sessions.find(session => session.session_id === saved) ?? sessions.at(-1);
     if (selected) void select(selected.session_id);
     else { clearSession(); notice(recovery.message || "No sessions. Choose New session to begin."); }
   } catch (error) {
@@ -287,21 +497,60 @@ element("delete-form", HTMLFormElement).addEventListener("submit", event => {
 
 form.addEventListener("submit", event => {
   event.preventDefault();
-  if (!api || !model || !current || !online || submitting || current.active_run_id || !prompt.value.trim()) return;
+  const queued = event.submitter === queueButton;
+  if (!api || !model || !current || (queued ? queueButton.disabled || queueButton.hidden : send.disabled) || !prompt.value.trim()) return;
   const activeApi = api, before = current, content = prompt.value;
-  submitting = true; controls(); notice("");
-  void activeApi.rpc("run/start", {
-    server_instance_id: instance, mutation_id: crypto.randomUUID(), session_id: before.session_id, expected_seq: before.seq,
+  const common = {
+    server_instance_id: instance, mutation_id: crypto.randomUUID(), session_id: before.session_id,
     input: [{type: "text", text: content}],
-    extensions: runExtensions(model, element("instructions", HTMLInputElement).value,
-      element("file-path", HTMLInputElement).value),
-  }).then(() => { if (current?.session_id === before.session_id) prompt.value = ""; })
+  };
+  submitting = true; controls(); notice("");
+  const extensions = runExtensions(model, element("instructions", HTMLInputElement).value,
+    element("file-path", HTMLInputElement).value);
+  const submission = queued
+    ? activeApi.rpc("session/follow_ups", {...common, action: "add", run_id: before.active_run_id, extensions})
+    : before.active_run_id === null
+    ? activeApi.rpc("run/start", {
+      ...common, expected_seq: before.seq, extensions,
+    })
+    : activeApi.rpc("run/steer", {...common, run_id: before.active_run_id});
+  void submission.then(() => { if (current?.session_id === before.session_id && prompt.value === content) prompt.value = ""; })
     .catch(error => {
       notice(error instanceof RpcError ? error.message : "Request outcome is unknown. Reconnecting will inspect the session; the task will not be automatically submitted again.");
       void select(before.session_id);
     }).finally(() => {submitting = false; controls();});
 });
-prompt.addEventListener("keydown", event => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {event.preventDefault(); if (!send.disabled) form.requestSubmit();} });
+prompt.addEventListener("keydown", event => {
+  if (event.key !== "Enter") return;
+  if (event.altKey && !queueButton.hidden && !queueButton.disabled) {
+    event.preventDefault(); form.requestSubmit(queueButton);
+  } else if (event.metaKey || event.ctrlKey) {
+    event.preventDefault(); if (!send.disabled) form.requestSubmit(send);
+  }
+});
+resumeQueue.addEventListener("click", () => {
+  const next = current?.follow_ups[0];
+  if (next) void updateFollowUps("resume", next.follow_up_id);
+});
+questionForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!api || !current?.question || answerButton.disabled || !questionAnswer.value.trim()) return;
+  const before = current, question = current.question;
+  submitting = true; controls(); notice("");
+  void api.rpc("run/answer_question", {
+    server_instance_id: instance, mutation_id: crypto.randomUUID(), session_id: before.session_id,
+    run_id: question.run_id, question_id: question.question_id, answer: questionAnswer.value,
+  }).catch(error => {
+    notice(error instanceof Error ? error.message : "Could not send the answer");
+    if (!(error instanceof RpcError) || error.kind !== "invalid_params") void select(before.session_id);
+  }).finally(() => {submitting = false; controls();});
+});
+questionAnswer.addEventListener("keydown", event => {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    if (!answerButton.disabled) questionForm.requestSubmit();
+  }
+});
 stop.addEventListener("click", () => {
   if (!api || !current?.active_run_id || stop.disabled) return;
   const before = current;
@@ -314,6 +563,22 @@ element("session-picker", HTMLSelectElement).addEventListener("change", event =>
   if (target instanceof HTMLSelectElement) void select(target.value);
 });
 newSession.addEventListener("click", () => {void createSession();});
+sessionSearch.addEventListener("input", renderSessions);
+openHistory.addEventListener("click", () => {
+  if (!current?.archived_runs || openHistory.disabled) return;
+  const last = current.archived_runs;
+  historyNavigation = {sessionId: current.session_id, last, ordinal: last};
+  element("history-messages", HTMLDivElement).replaceChildren();
+  historyDialog.showModal();
+  void showArchivedRun(last);
+});
+historyOlder.addEventListener("click", () => {
+  if (historyNavigation) void showArchivedRun(historyNavigation.ordinal - 1);
+});
+historyNewer.addEventListener("click", () => {
+  if (historyNavigation) void showArchivedRun(historyNavigation.ordinal + 1);
+});
+historyDialog.addEventListener("close", () => { historyNavigation = null; });
 element("reconnect", HTMLButtonElement).addEventListener("click", () => {if (api) void connect(api.token); else dialog.showModal();});
 document.querySelectorAll<HTMLButtonElement>("[data-prompt]").forEach(button => {
   button.addEventListener("click", () => {

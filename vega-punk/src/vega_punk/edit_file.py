@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
-from typing import Never, cast
+from typing import Literal, Never, cast
 from uuid import uuid4
 
 from eppect import Effect, fail, from_awaitable
@@ -48,24 +48,46 @@ def _arguments(raw: str, fields: set[str], maximum: int) -> dict[str, str]:
     for key, value in values.items():
         if len(value.encode("utf-8")) > (4096 if key == "path" else maximum):
             raise ValueError(key + " exceeds the byte limit")
-    path = Path(values["path"])
+    _relative_path(values["path"])
+    return values
+
+
+def _relative_path(relative: str) -> Path:
+    path = Path(relative)
     if (
-        not values["path"]
+        not relative
         or not path.parts
         or path.is_absolute()
         or ".." in path.parts
-        or "\x00" in values["path"]
+        or "\x00" in relative
+        or len(relative.encode()) > 4096
     ):
         raise ValueError("path must be workspace-relative without parent traversal")
     if any(part.casefold() == ".git" for part in path.parts):
         raise ValueError("Git metadata cannot be edited")
-    return values
+    return path
 
 
 @dataclass(frozen=True)
 class _Snapshot:
     info: os.stat_result
     data: bytes
+
+
+@dataclass(frozen=True)
+class FileChange:
+    path: str
+    mode: Literal["create", "edit", "write", "delete"]
+    content: str = ""
+    old_text: str = ""
+
+
+@dataclass(frozen=True)
+class _PreparedChange:
+    change: FileChange
+    before: _Snapshot | None
+    old: str
+    new: str
 
 
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
@@ -139,45 +161,96 @@ class WorkspaceFiles:
             os.close(descriptor)
 
     def apply(
-        self, values: dict[str, str], cancelled: Event, *, create: bool
+        self, changes: tuple[FileChange, ...], cancelled: Event, *, batch: bool = False
     ) -> str | ToolError:
         while not self._lock.acquire(timeout=0.05):
             if cancelled.is_set():
                 return ToolError("Edit cancelled before it started")
+        applied: list[str] = []
         try:
-            if cancelled.is_set():
-                return ToolError("Edit cancelled before it started")
-            with self._parent(values["path"]) as (parent, name):
-                before = None if create else self._snapshot(parent, name)
-                old = "" if before is None else before.data.decode("utf-8")
-                if create:
-                    new = values["content"]
-                else:
-                    old_text, new_text = values["old_text"], values["new_text"]
-                    if not old_text or old_text == new_text:
-                        raise ValueError(
-                            "old_text must be nonempty and different from new_text"
-                        )
-                    first = old.find(old_text)
-                    if first < 0:
-                        raise ValueError("old_text was not found; read the file again")
-                    if old.find(old_text, first + 1) >= 0:
-                        raise ValueError("old_text is ambiguous; include more context")
-                    new = old[:first] + new_text + old[first + len(old_text) :]
-                data = new.encode("utf-8")
-                if len(data) > self.max_bytes:
-                    raise ValueError("Result exceeds the file byte limit")
-                if before is not None and (
-                    not before.info.st_mode & 0o222 or before.info.st_mode & 0o7000
-                ):
-                    raise ValueError("File has read-only or special permission bits")
-                return self._write(
-                    parent, name, before, data, cancelled, values["path"], old, new
-                )
+            prepared = []
+            for change in changes:
+                if cancelled.is_set():
+                    raise ValueError("Edit cancelled")
+                prepared.append(self._prepare(change))
+            receipt = ""
+            for item in prepared:
+                if cancelled.is_set():
+                    raise ValueError("Edit cancelled")
+                receipt = self._apply_prepared(item, cancelled)
+                applied.append(item.change.path)
+            result: dict[str, list[str]] = {"applied": applied}
+            return json.dumps(result) if batch else receipt
         except (OSError, ValueError, UnicodeError) as error:
-            return ToolError("Cannot edit file: " + str(error))
+            previous = (
+                "\nApplied before failure: " + json.dumps(applied) if applied else ""
+            )
+            return ToolError(f"Cannot apply file change: {error}{previous}")
         finally:
             self._lock.release()
+
+    def _prepare(self, change: FileChange) -> _PreparedChange:
+        with self._parent(change.path) as (parent, name):
+            try:
+                if change.mode == "create":
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    raise ValueError(f"{change.path} already exists")
+                before = self._snapshot(parent, name)
+            except FileNotFoundError:
+                if change.mode not in ("write", "create"):
+                    raise
+                before = None
+        old = "" if before is None else before.data.decode("utf-8")
+        if before is not None and (
+            not before.info.st_mode & 0o222 or before.info.st_mode & 0o7000
+        ):
+            raise ValueError("File has read-only or special permission bits")
+        new = change.content
+        if change.mode == "edit":
+            if not change.old_text or change.old_text == new:
+                raise ValueError(
+                    "old_text must be nonempty and different from new_text"
+                )
+            first = old.find(change.old_text)
+            if first < 0:
+                raise ValueError(
+                    f"old_text was not found in {change.path}; read the file again"
+                )
+            if old.find(change.old_text, first + 1) >= 0:
+                raise ValueError(
+                    f"old_text is ambiguous in {change.path}; include more context"
+                )
+            new = old[:first] + new + old[first + len(change.old_text) :]
+        if change.mode == "delete" and old != change.old_text:
+            raise ValueError(f"{change.path} does not match the expected content")
+        if len(new.encode()) > self.max_bytes:
+            raise ValueError("Result exceeds the file byte limit")
+        return _PreparedChange(change, before, old, new)
+
+    def _apply_prepared(self, item: _PreparedChange, cancelled: Event) -> str:
+        with self._parent(item.change.path) as (parent, name):
+            if item.change.mode == "delete":
+                assert item.before is not None
+                self._check_unchanged(parent, name, item.before)
+                if cancelled.is_set():
+                    raise ValueError("Edit cancelled before commit")
+                os.unlink(name, dir_fd=parent)
+                return ""
+            return self._write(
+                parent,
+                name,
+                item.before,
+                item.new.encode(),
+                cancelled,
+                item.change.path,
+                item.old,
+                item.new,
+            )
+
+    def _check_unchanged(self, parent: int, name: str, before: _Snapshot) -> None:
+        current = self._snapshot(parent, name)
+        if _stamp(current.info) != _stamp(before.info) or current.data != before.data:
+            raise ValueError("File changed before commit; inspect it again")
 
     def _write(
         self,
@@ -210,12 +283,7 @@ class WorkspaceFiles:
             finally:
                 os.close(descriptor)
             if before is not None:
-                current = self._snapshot(parent, name)
-                if (
-                    _stamp(current.info) != _stamp(before.info)
-                    or current.data != before.data
-                ):
-                    raise ValueError("File changed before commit; inspect it again")
+                self._check_unchanged(parent, name, before)
             if cancelled.is_set():
                 raise ValueError("Edit cancelled before commit")
             self._commit(parent, temporary, name, create=before is None)
@@ -269,11 +337,12 @@ class WorkspaceFiles:
 @dataclass(frozen=True)
 class EditFile:
     files: WorkspaceFiles
+    name: Literal["edit", "edit_file"] = "edit_file"
 
     @property
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
-            "edit_file",
+            self.name,
             "Replace exactly one occurrence of old_text in an existing regular UTF-8 workspace file. "
             "Read the file first and include enough context for a unique match. No symlinks or Git metadata. "
             "Returns content hashes and a bounded diff preview. Cancellation may leave a committed edit; inspect before retrying.",
@@ -282,38 +351,53 @@ class EditFile:
         )
 
     def execute(self, arguments_json: str) -> Effect[str, ToolError, Never]:
-        return _execute(self.files, arguments_json, create=False)
+        return _execute(self.files, arguments_json, mode="edit")
 
 
 @dataclass(frozen=True)
 class CreateFile:
     files: WorkspaceFiles
+    overwrite: bool = False
 
     @property
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
-            "create_file",
-            "Create one new UTF-8 workspace file in an existing directory, failing if the path exists. "
-            "No symlinks or Git metadata. New files use owner-only permissions. Returns hashes and a bounded diff preview.",
+            "write" if self.overwrite else "create_file",
+            (
+                "Write the complete contents of one UTF-8 workspace file in an existing directory. "
+                if self.overwrite
+                else "Create one new UTF-8 workspace file in an existing directory, failing if the path exists. "
+            )
+            + "No symlinks or Git metadata. New files use owner-only permissions. Returns hashes and a bounded diff preview.",
             '{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},'
             '"required":["path","content"],"additionalProperties":false}',
         )
 
     def execute(self, arguments_json: str) -> Effect[str, ToolError, Never]:
-        return _execute(self.files, arguments_json, create=True)
+        return _execute(
+            self.files, arguments_json, mode="write" if self.overwrite else "create"
+        )
 
 
 @fn
-def _execute(files: WorkspaceFiles, raw: str, *, create: bool) -> Gen[str, ToolError]:
+def _execute(
+    files: WorkspaceFiles, raw: str, *, mode: Literal["create", "write", "edit"]
+) -> Gen[str, ToolError]:
     try:
-        fields = {"path", "content"} if create else {"path", "old_text", "new_text"}
+        fields = (
+            {"path", "old_text", "new_text"} if mode == "edit" else {"path", "content"}
+        )
         values = _arguments(raw, fields, files.max_bytes)
     except (ValueError, UnicodeError, RecursionError) as error:
         return (yield from fail(ToolError("Invalid file arguments: " + str(error))))
+    change = FileChange(
+        values["path"],
+        mode,
+        values.get("content", values.get("new_text", "")),
+        values.get("old_text", ""),
+    )
     value = yield from from_awaitable(
-        lambda: run_owned(
-            lambda cancelled: files.apply(values, cancelled, create=create)
-        )
+        lambda: run_owned(lambda cancelled: files.apply((change,), cancelled))
     )
     if isinstance(value, ToolError):
         return (yield from fail(value))

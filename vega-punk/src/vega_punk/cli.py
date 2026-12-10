@@ -5,6 +5,8 @@ from argparse import ArgumentParser
 from importlib.metadata import version
 from pathlib import Path
 
+from vega_punk.domain import EXTRA_TOOL_NAMES, ExtraToolName
+
 
 def main() -> None:
     parser = ArgumentParser(prog="vega-punk", description="A minimal coding agent.")
@@ -20,16 +22,39 @@ def main() -> None:
         "--model", help="Model ID for the selected provider (or VEGA_PUNK_MODEL)"
     )
     shared.add_argument("--max-tokens", type=int, default=4096)
-    shared.add_argument("--model-timeout", type=float, default=120)
     shared.add_argument(
+        "--context-window",
+        type=int,
+        default=32768,
+        help="Estimated model context limit including output (default: 32768 tokens)",
+    )
+    shared.add_argument("--model-timeout", type=float, default=120)
+    edit_tools = shared.add_mutually_exclusive_group()
+    edit_tools.add_argument(
         "--allow-edits",
         action="store_true",
-        help="Allow edit_file and create_file in this workspace (default: read-only)",
+        help="Enable dedicated file edit tools (default on POSIX)",
     )
-    shared.add_argument(
+    edit_tools.add_argument(
+        "--no-edits",
+        dest="allow_edits",
+        action="store_false",
+        help="Disable dedicated file edit tools",
+    )
+    command_tools = shared.add_mutually_exclusive_group()
+    command_tools.add_argument(
         "--allow-commands",
         action="store_true",
-        help="Allow host commands with filesystem/network access (not a sandbox)",
+        help="Enable Bash and argv command tools (default on POSIX)",
+    )
+    command_tools.add_argument(
+        "--no-commands",
+        dest="allow_commands",
+        action="store_false",
+        help="Disable Bash and argv command tools",
+    )
+    shared.set_defaults(
+        allow_commands=os.name == "posix", allow_edits=os.name == "posix"
     )
     shared.add_argument(
         "--command-timeout",
@@ -38,9 +63,35 @@ def main() -> None:
         help="Maximum command duration including slot wait, in seconds (default: 60)",
     )
     shared.add_argument(
+        "--background-timeout",
+        type=float,
+        default=3600,
+        help="Maximum background Bash job duration in seconds (default: 3600)",
+    )
+    shared.add_argument(
+        "--no-webfetch",
+        dest="allow_webfetch",
+        action="store_false",
+        help="Disable fetching public web pages",
+    )
+    selected_extras: list[ExtraToolName] = []
+    shared.add_argument(
+        "--extra-tool",
+        choices=EXTRA_TOOL_NAMES,
+        action="append",
+        default=selected_extras,
+        help="Enable an extra tool. Repeat to enable more than one.",
+    )
+    storage = shared.add_mutually_exclusive_group()
+    storage.add_argument(
         "--state-file",
         type=Path,
-        help="Opt in to durable sessions in a private checkpoint file",
+        help="Use a specific session database. Legacy JSON checkpoints are migrated with a backup.",
+    )
+    storage.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Keep sessions only for this process",
     )
     commands = parser.add_subparsers(dest="command")
     serve_command = commands.add_parser(
@@ -60,20 +111,29 @@ def main() -> None:
 
     from vega_punk.anthropic import AnthropicConfig
     from vega_punk.copilot import CopilotConfig
-    from vega_punk.runtime import ModelConfig
+    from vega_punk.runtime import ModelConfig, workspace_state_file
     from vega_punk.session_store import StoreError
     from vega_punk.workspace import WorkspacePolicy
 
     root: Path = arguments.root
     state_file: Path | None = arguments.state_file
+    ephemeral: bool = arguments.ephemeral
     allow_edits: bool = arguments.allow_edits
     allow_commands: bool = arguments.allow_commands
     command_timeout: float = arguments.command_timeout
+    background_timeout: float = arguments.background_timeout
+    allow_webfetch: bool = arguments.allow_webfetch
+    extra_tools: list[ExtraToolName] = arguments.extra_tool
+    context_window: int = arguments.context_window
     try:
         policy = WorkspacePolicy(
             allow_edits=allow_edits,
             allow_commands=allow_commands,
             command_timeout_seconds=command_timeout,
+            background_timeout_seconds=background_timeout,
+            allow_webfetch=allow_webfetch,
+            extra_tools=frozenset(extra_tools),
+            context_window_tokens=context_window,
         )
     except ValueError as error:
         parser.error(str(error))
@@ -112,6 +172,8 @@ def main() -> None:
         parser.error("--model requires --provider anthropic or copilot")
 
     try:
+        if state_file is None and not ephemeral:
+            state_file = workspace_state_file(root, config)
         if command == "tui":
             stdin_is_tty: bool = sys.stdin.isatty()
             stdout_is_tty: bool = sys.stdout.isatty()

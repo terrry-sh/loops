@@ -19,6 +19,7 @@ import "../styles/app.css";
         <div class="section-label">WORKSPACE</div>
         <div class="workspace-name"><span class="folder-icon">⌁</span><span id="workspace-label">Connecting…</span></div>
         <div class="section-label sessions-label">SESSIONS</div>
+        <input id="session-search" type="search" aria-label="Search session titles" placeholder="Search sessions" disabled />
         <nav id="sessions" aria-label="Sessions"></nav>
         <div class="sidebar-bottom"><span class="status-dot" id="connection-dot"></span><span id="connection">Waiting for backend</span><button id="reconnect" aria-label="Reconnect to backend" title="Reconnect">↻</button></div>
       </aside>
@@ -26,7 +27,7 @@ import "../styles/app.css";
       <main>
         <header class="topbar"><div class="breadcrumb">Workspace <span>/</span> <strong id="session-title">New session</strong></div><div class="backend-tag"><span class="status-dot"></span>Local backend</div></header>
         <div id="notice" role="status" aria-live="polite" hidden></div>
-        <div class="session-toolbar"><div><span class="eyebrow">AGENT SESSION</span><h1 id="heading">A little context.<br />A clear next step.</h1></div><div class="session-actions"><div id="run-status" class="run-status">Ready</div><button id="delete-session" type="button" class="delete-session" hidden disabled>Delete session</button></div></div>
+        <div class="session-toolbar"><div><span class="eyebrow">AGENT SESSION</span><h1 id="heading">A little context.<br />A clear next step.</h1></div><div class="session-actions"><div id="run-status" class="run-status">Ready</div><button id="open-history" class="cancel-button" type="button" hidden>History</button><button id="delete-session" type="button" class="delete-session" hidden disabled>Delete session</button></div></div>
         <section id="conversation" aria-label="Conversation" aria-live="polite" aria-busy="false">
           <div id="empty-state" class="empty-state">
             <div class="orbit" aria-hidden="true"><span>✦</span></div>
@@ -40,11 +41,27 @@ import "../styles/app.css";
           <div id="messages"></div>
         </section>
         <section class="composer-region" aria-label="Task input">
+          <section id="follow-ups" aria-labelledby="follow-up-heading" hidden>
+            <div class="follow-up-header">
+              <strong id="follow-up-heading">Follow-ups</strong>
+              <button id="resume-follow-ups" type="button" hidden>Resume queue</button>
+            </div>
+            <ol id="follow-up-list"></ol>
+          </section>
+          <form id="question-form" aria-labelledby="question-text" hidden>
+            <p id="question-text" role="status"></p>
+            <div id="question-options"></div>
+            <div class="question-reply">
+              <label for="question-answer" class="sr-only">Your answer</label>
+              <textarea id="question-answer" rows="2" maxlength="8000" placeholder="Type your answer…" required></textarea>
+              <button id="answer-question" type="submit">Answer</button>
+            </div>
+          </form>
           <form id="prompt-form">
             <label for="prompt" class="sr-only">Task for Vega-punk</label>
             <textarea id="prompt" name="prompt" placeholder="Give Vega-punk a task…" rows="2" maxlength="8000" required disabled></textarea>
             <details class="task-context"><summary>Task context <span>optional</span></summary><div class="context-fields"><label id="file-context">File to inspect<input id="file-path" value="README.md" maxlength="256" spellcheck="false" /></label><label>Instructions<input id="instructions" placeholder="e.g. Keep the answer concise" maxlength="2000" /></label></div></details>
-            <div class="composer-bottom"><div class="model-label"><span class="model-icon">✦</span><span id="model-name">Connecting…</span><span id="demo-badge" class="demo-badge" hidden>DEMO</span><span id="workspace-policy">Read-only workspace tools</span></div><div class="composer-actions"><span class="keyboard-hint">⌘ / Ctrl ↵ to send</span><button id="cancel-run" type="button" class="cancel-button" hidden>■ Stop</button><button id="send" type="submit" disabled>Run task <span>↑</span></button></div></div>
+            <div class="composer-bottom"><div class="model-label"><span class="model-icon">✦</span><span id="model-name">Connecting…</span><span id="demo-badge" class="demo-badge" hidden>DEMO</span><span id="workspace-policy">Read-only workspace tools</span></div><div class="composer-actions"><span class="keyboard-hint">⌘ / Ctrl ↵ to send</span><button id="cancel-run" type="button" class="cancel-button" hidden>■ Stop</button><button id="queue-follow-up" type="submit" class="cancel-button" title="Queue this prompt after the current run" hidden>Queue next</button><button id="send" type="submit" disabled><span id="send-label">Run task</span> <span aria-hidden="true">↑</span></button></div></div>
           </form>
           <p id="model-note" class="composer-note">Connect to choose a task.</p>
         </section>
@@ -63,6 +80,27 @@ import "../styles/app.css";
       <p id="delete-description">This permanently removes the session's conversation, runs, and tool results from Vega-punk. Workspace files stay unchanged.</p>
       <div class="dialog-actions"><button id="keep-session" type="button" autofocus>Keep session</button><button id="confirm-delete" type="submit">Delete session</button></div>
     </form></dialog>
+    <dialog id="history-dialog" aria-labelledby="history-heading">
+      <h2 id="history-heading">Archived conversation</h2>
+      <p id="history-status" role="status"></p>
+      <div id="history-messages"></div>
+      <form class="dialog-actions" method="dialog">
+        <button id="history-older" type="button" disabled>Older</button>
+        <button id="history-newer" type="button" disabled>Newer</button>
+        <button type="submit" autofocus>Close</button>
+      </form>
+    </dialog>
+    <dialog id="request-dialog" aria-labelledby="request-heading">
+      <h2 id="request-heading">Inspect request</h2>
+      <p id="request-status" role="status"></p>
+      <div id="request-body"></div>
+      <form class="dialog-actions" method="dialog">
+        <button id="request-earlier" type="button" disabled>Earlier</button>
+        <button id="request-later" type="button" disabled>Later</button>
+        <button id="request-latest" type="button" disabled>Latest</button>
+        <button type="submit" autofocus>Close</button>
+      </form>
+    </dialog>
     <script>import "../client/app.ts";</script>
   </body>
 </html>

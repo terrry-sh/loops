@@ -1,7 +1,7 @@
 """One-loop session admission and bounded snapshot/tail projection."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Literal, Never
 from uuid import uuid4
@@ -10,34 +10,73 @@ import msgspec
 from eppect import DieReason, Effect, ExitSuccess, FailReason, Fiber, sync
 
 from vega_punk import wire as w
-from vega_punk.agent import run_agent
+from vega_punk.agent import SteeringBoundary, run_agent
+from vega_punk.background_jobs import BackgroundJobs
+from vega_punk.conversation_context import (
+    extend_memory,
+    model_context,
+    run_history,
+    transcript_history,
+)
 from vega_punk.domain import (
+    ContextWindowExceeded,
     IncompleteResponse,
-    Message,
     ModelError,
     Provider,
     RequestLimitReached,
     RunError,
     RunRequest,
     RunResult,
+    ToolError,
+    UserMessage,
 )
+from vega_punk.question import QuestionPrompt
+from vega_punk.run_inspection import inspect_run, instruction_sections, record_request
 from vega_punk.services import (
     AgentEvent,
     AgentRequirements,
     MessageAdded,
     MessageStarted,
     MessageTextDelta,
+    ModelStarted,
     RunFinished,
     ToolFinished,
     ToolStarted,
 )
+from vega_punk.session_transfer import (
+    ForkCopy,
+    archive_sample,
+    export_line,
+    fork_prefix,
+    recent_runs,
+    remember_run,
+    saved_through,
+)
 from vega_punk.workspace import WorkspacePolicy
+from vega_punk.workspace_diff import WorkspaceDiff
 
 type Launch = Callable[
     [Effect[RunResult, RunError, AgentRequirements]], Fiber[RunResult, RunError]
 ]
-type MutationParams = w.Create | w.Start | w.Cancel | w.Delete
-type MutationResult = w.Created | w.Accepted | w.Cancelled | w.Deleted
+type MutationParams = (
+    w.Create
+    | w.Start
+    | w.Steer
+    | w.AnswerQuestion
+    | w.Cancel
+    | w.Delete
+    | w.UpdateFollowUps
+    | w.ForkSession
+)
+type MutationResult = (
+    w.Created
+    | w.Accepted
+    | w.Steered
+    | w.QuestionAnswered
+    | w.Cancelled
+    | w.Deleted
+    | w.FollowUpsUpdated
+)
 
 
 class ResourceLimit(Exception):
@@ -66,7 +105,11 @@ class Subscription:
 @dataclass
 class Session:
     snapshot: w.Snapshot
-    history: tuple[Message, ...] = ()
+    memory: str = ""
+    archive: list[w.ArchivedRun] = field(default_factory=list)
+    steering_open: bool = False
+    active_trace: w.RunTrace | None = None
+    traces: dict[str, w.RunTrace] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -86,6 +129,17 @@ def _messages_with(
     return snapshot.messages + (view,)
 
 
+def _prompt_text(items: tuple[w.TextInput, ...]) -> str:
+    if not items or not all(item.text.strip() for item in items):
+        raise w.ProtocolError("invalid_params", "Supply nonempty text input", -32602)
+    prompt = "\n".join(item.text for item in items)
+    if len(prompt.encode("utf-8")) > 8000:
+        raise w.ProtocolError(
+            "invalid_params", "Prompt exceeds 8000 UTF-8 bytes", -32602
+        )
+    return prompt
+
+
 class Controller:
     def __init__(
         self,
@@ -94,14 +148,18 @@ class Controller:
         model: str = "scripted-demo",
         provider: Provider = "demo",
         policy: WorkspacePolicy = WorkspacePolicy(),
+        project_instructions: str = "",
     ) -> None:
         self.instance_id = uuid4().hex
         self.workspace_label = workspace_label
         self.model = model
         self.provider = provider
+        self.project_instructions = project_instructions
         self.execution_policy = policy.label
         self.file_edits = policy.allow_edits
         self.command_timeout_seconds = policy.command_timeout_seconds
+        self.context_window_tokens = policy.context_window_tokens
+        self.output_reserve_tokens = 1024
         self.storage_status: Literal["memory", "ready", "failed"] = "memory"
         self.durable_sessions = False
         self.accepting = True
@@ -110,6 +168,9 @@ class Controller:
         self.mutations: dict[str, Mutation] = {}
         self.roots: dict[str, Fiber[RunResult, RunError]] = {}
         self.run_sessions: dict[str, str] = {}
+        self.background_jobs: BackgroundJobs | None = None
+        self.workspace_diff: WorkspaceDiff | None = None
+        self._question_waiters: dict[str, asyncio.Future[str]] = {}
         self.launch: Launch | None = None
         self.interrupt: Callable[[Fiber[RunResult, RunError]], None] | None = None
 
@@ -134,6 +195,13 @@ class Controller:
                 "vega.snapshot_notifications",
                 "vega.session_delete",
                 "vega.run",
+                "vega.run_steer",
+                "vega.follow_ups",
+                "vega.session_fork",
+                "vega.session_export",
+                "vega.question",
+                "vega.session_history",
+                "vega.run_inspection",
             )
             + (("vega.demo",) if self.provider == "demo" else ()),
             storage_status=self.storage_status,
@@ -156,6 +224,71 @@ class Controller:
     async def snapshots(self) -> tuple[w.Snapshot, ...]:
         return tuple(session.snapshot for session in self.sessions.values())
 
+    async def history_page(self, params: w.SessionHistory) -> w.HistoryPage:
+        return self._history_page(params)
+
+    async def run_inspection(self, params: w.InspectRun) -> w.RunInspection:
+        return self._run_inspection(params)
+
+    async def export_session(self, params: w.ExportSession) -> AsyncGenerator[bytes]:
+        snapshots = await self.snapshots()
+        snapshot = next(
+            (item for item in snapshots if item.session_id == params.session_id), None
+        )
+        if snapshot is None:
+            raise w.ProtocolError("not_found", "Session does not exist in this backend")
+        through = saved_through(snapshot, params.through)
+        yield export_line(
+            "session",
+            format="vega-session",
+            version=1,
+            session_id=snapshot.session_id,
+            title=snapshot.title,
+            through=through,
+            forked_from=snapshot.forked_from,
+        )
+        async for entry in self._export_history(snapshot, through):
+            yield export_line("run", entry=entry)
+            trace = await self._load_trace(snapshot.session_id, entry.run.run_id)
+            if trace is not None:
+                yield export_line("request_trace", trace=trace)
+
+    async def _export_history(
+        self, snapshot: w.Snapshot, through: int
+    ) -> AsyncGenerator[w.ArchivedRun]:
+        for ordinal in range(1, min(through, snapshot.archived_runs) + 1):
+            page = await self.history_page(
+                w.SessionHistory(session_id=snapshot.session_id, before=ordinal + 1)
+            )
+            if page.entry is None or page.entry.ordinal != ordinal:
+                raise w.ProtocolError(
+                    "not_found", "Session history is no longer available"
+                )
+            yield page.entry
+        for entry in recent_runs(snapshot, through):
+            yield entry
+
+    async def _load_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
+        return self._session(session_id).traces.get(run_id)
+
+    def _run_inspection(self, params: w.InspectRun) -> w.RunInspection:
+        session = self._session(params.session_id)
+        return inspect_run(params, session.traces.get(params.run_id))
+
+    def _retain_trace(self, session: Session, trace: w.RunTrace) -> None:
+        session.traces[trace.run_id] = trace
+
+    def _history_ordinal(self, params: w.SessionHistory) -> int:
+        last = self._session(params.session_id).snapshot.archived_runs
+        return last if params.before is None else min(last, params.before - 1)
+
+    def _history_page(self, params: w.SessionHistory) -> w.HistoryPage:
+        ordinal = self._history_ordinal(params)
+        if ordinal <= 0:
+            return w.HistoryPage(entry=None, next_before=None)
+        entry = self.sessions[params.session_id].archive[ordinal - 1]
+        return w.HistoryPage(entry=entry, next_before=ordinal if ordinal > 1 else None)
+
     def handle(self, request: w.RpcRequest) -> w.RpcResult:
         return self._handle(request)
 
@@ -168,33 +301,38 @@ class Controller:
                 return self._mutate(w.decode_params(raw, w.Create))
             case "session/delete":
                 return self._mutate(w.decode_params(raw, w.Delete))
+            case "session/fork":
+                return self._mutate(w.decode_params(raw, w.ForkSession))
             case "run/start":
                 return self._mutate(w.decode_params(raw, w.Start))
+            case "run/steer":
+                return self._mutate(w.decode_params(raw, w.Steer))
+            case "session/follow_ups":
+                return self._mutate(w.decode_params(raw, w.UpdateFollowUps))
+            case "run/answer_question":
+                return self._mutate(w.decode_params(raw, w.AnswerQuestion))
             case "run/cancel":
                 return self._mutate(w.decode_params(raw, w.Cancel))
             case "session/list":
-                params = w.decode_params(raw, w.ListSessions)
-                summaries = tuple(
-                    w.SessionSummary(
-                        session_id=s.session_id,
-                        workspace_id=s.workspace_id,
-                        seq=s.seq,
-                        active_run_id=s.active_run_id,
-                        title=s.title,
-                    )
-                    for item in self.sessions.values()
-                    if (s := item.snapshot)
-                )
-                return w.Listed(sessions=summaries[: params.limit])
+                return self._list_sessions(w.decode_params(raw, w.ListSessions))
             case "session/attach":
                 return self._attach(w.decode_params(raw, w.Attach))
+            case "session/history":
+                return self._history_page(w.decode_params(raw, w.SessionHistory))
+            case "run/inspect":
+                return self._run_inspection(w.decode_params(raw, w.InspectRun))
             case "subscription/close":
                 self.close_subscription(w.decode_params(raw, w.Close).subscription_id)
                 return w.Closed()
             case _:
                 raise w.ProtocolError("method_not_found", "Unknown method", -32601)
 
-    def _mutate(self, params: MutationParams) -> MutationResult:
+    def _mutate(
+        self,
+        params: MutationParams,
+        *,
+        fork_entries: dict[int, w.ArchivedRun] | None = None,
+    ) -> MutationResult:
         if not self.accepting:
             raise w.ProtocolError("unavailable", "Backend is shutting down")
         if params.server_instance_id != self.instance_id:
@@ -212,7 +350,13 @@ class Controller:
                 )
             return previous.result
         # Cleanup has reserved capacity: normal work never consumes it.
-        maximum = 1024 if isinstance(params, (w.Cancel, w.Delete)) else 512
+        maximum = (
+            1024
+            if isinstance(params, (w.Cancel, w.Delete, w.AnswerQuestion))
+            or isinstance(params, w.UpdateFollowUps)
+            and params.action == "remove"
+            else 512
+        )
         if len(self.mutations) >= maximum:
             raise w.ProtocolError(
                 "resource_exhausted", "Mutation budget reached; restart the backend"
@@ -221,12 +365,80 @@ class Controller:
             result: MutationResult = self._create(params)
         elif isinstance(params, w.Delete):
             result = self._delete(params)
+        elif isinstance(params, w.ForkSession):
+            result = self._fork_session(params, fork_entries)
         elif isinstance(params, w.Start):
             result = self._start(params)
+        elif isinstance(params, w.Steer):
+            result = self._steer(params)
+        elif isinstance(params, w.UpdateFollowUps):
+            result = self._update_follow_ups(params)
+        elif isinstance(params, w.AnswerQuestion):
+            result = self._answer_question(params)
         else:
             result = self._cancel(params)
         self.mutations[params.mutation_id] = Mutation(fingerprint, result)
         return result
+
+    def _fork_session(
+        self, params: w.ForkSession, archived_entries: dict[int, w.ArchivedRun] | None
+    ) -> w.Created:
+        source = self._session(params.session_id)
+        snapshot = source.snapshot
+        through = saved_through(snapshot, params.through)
+        prefix = fork_prefix(snapshot, through)
+        if archived_entries is None:
+            archived_entries = {run.ordinal: run for run in source.archive}
+        if through <= snapshot.archived_runs:
+            tail = tuple(
+                archived_entries[ordinal] for ordinal in range(prefix + 1, through + 1)
+            )
+            memory = ""
+            for ordinal in archive_sample(prefix):
+                memory = remember_run(memory, archived_entries[ordinal])
+        else:
+            tail = recent_runs(snapshot, through)
+            memory = source.memory
+        identity = uuid4().hex
+        forked_from = w.ForkOrigin(
+            session_id=snapshot.session_id, run_id=tail[-1].run.run_id, ordinal=through
+        )
+        candidate, rolled_out = self._trim_snapshot(
+            w.Snapshot(
+                session_id=identity,
+                workspace_id=snapshot.workspace_id,
+                seq=0,
+                active_run_id=None,
+                title=snapshot.title[:51] + " (fork)",
+                runs=tuple(entry.run for entry in tail),
+                messages=tuple(message for entry in tail for message in entry.messages),
+                tools=tuple(tool for entry in tail for tool in entry.tools),
+                steering=tuple(item for entry in tail for item in entry.steering),
+                archived_runs=prefix,
+                forked_from=forked_from,
+            )
+        )
+        if len(msgspec.json.encode(candidate)) > 524288:
+            raise ResourceLimit("The selected run is too large to fork")
+        session = Session(candidate, memory)
+        copy = ForkCopy(
+            snapshot.session_id, prefix, tuple(entry.run.run_id for entry in tail)
+        )
+        self._copy_fork(source, session, copy)
+        for entry in rolled_out:
+            session.memory = remember_run(session.memory, entry)
+            self._archive_run(session, entry)
+        self.sessions[identity] = session
+        return w.Created(session_id=identity)
+
+    def _copy_fork(self, source: Session, target: Session, copy: ForkCopy) -> None:
+        target.archive = source.archive[: copy.prefix]
+        identities = {entry.run.run_id for entry in target.archive}.union(copy.tail_ids)
+        target.traces = {
+            run_id: trace
+            for run_id, trace in source.traces.items()
+            if run_id in identities
+        }
 
     def _session(self, identity: str) -> Session:
         try:
@@ -236,13 +448,37 @@ class Controller:
                 "not_found", "Session does not exist in this backend"
             ) from error
 
+    def _list_sessions(self, params: w.ListSessions) -> w.Listed:
+        identities = list(self.sessions)
+        start = 0
+        if params.cursor is not None:
+            try:
+                start = identities.index(params.cursor) + 1
+            except ValueError as error:
+                raise w.ProtocolError(
+                    "conflict", "Session list changed; start from the first page"
+                ) from error
+        stop = start + params.limit
+        snapshots = (
+            self.sessions[identity].snapshot for identity in identities[start:stop]
+        )
+        return w.Listed(
+            sessions=tuple(
+                w.SessionSummary(
+                    session_id=item.session_id,
+                    workspace_id=item.workspace_id,
+                    title=item.title,
+                    seq=item.seq,
+                    active_run_id=item.active_run_id,
+                )
+                for item in snapshots
+            ),
+            next_cursor=identities[stop - 1] if stop < len(identities) else None,
+        )
+
     def _create(self, params: w.Create) -> w.Created:
         if params.workspace_id != "workspace":
             raise w.ProtocolError("not_found", "Unknown workspace")
-        if len(self.sessions) >= 16:
-            raise w.ProtocolError(
-                "resource_exhausted", "Session limit reached; delete an idle session"
-            )
         identity = uuid4().hex
         self.sessions[identity] = Session(
             w.Snapshot(
@@ -271,6 +507,8 @@ class Controller:
         del self.sessions[params.session_id]
 
         def close_observers() -> None:
+            if self.background_jobs is not None:
+                self.background_jobs.stop_session(params.session_id)
             for identity, subscription in tuple(self.subscriptions.items()):
                 if subscription.session_id == params.session_id:
                     self.close_subscription(identity)
@@ -290,31 +528,37 @@ class Controller:
             raise w.ProtocolError(
                 "conflict", "Session changed; refresh before submitting"
             )
-        if len(old.runs) >= 32:
-            raise w.ProtocolError(
-                "resource_exhausted", "Run limit reached; create a new session"
-            )
-        if not params.input or not all(item.text.strip() for item in params.input):
-            raise w.ProtocolError(
-                "invalid_params", "Supply nonempty text input", -32602
-            )
-        prompt = "\n".join(item.text for item in params.input)
-        if len(prompt.encode("utf-8")) > 8000:
-            raise w.ProtocolError(
-                "invalid_params", "Prompt exceeds 8000 UTF-8 bytes", -32602
-            )
-        if self.launch is None:
-            raise w.ProtocolError("unavailable", "Runtime is not ready")
-        if self.provider != "demo" and params.extensions.demo is not None:
+        self._check_extensions(params.extensions)
+        return self._begin(
+            session, _prompt_text(params.input), params.extensions, params.mutation_id
+        )
+
+    def _check_extensions(self, extensions: w.Extensions) -> None:
+        if self.provider != "demo" and extensions.demo is not None:
             raise w.ProtocolError(
                 "invalid_params",
                 "Demo options are unavailable for this provider",
                 -32602,
             )
-        demo = params.extensions.demo or w.DemoOptions()
-        instructions = params.extensions.run.instructions or demo.instructions
-        if self.provider == "demo":
-            instructions = "vega-demo-file:" + demo.read_path + "\n" + instructions
+
+    def _begin(
+        self,
+        session: Session,
+        prompt: str,
+        extensions: w.Extensions,
+        mutation_id: str | None,
+        *,
+        consume_follow_up: bool = False,
+    ) -> w.Accepted:
+        old = session.snapshot
+        if self.launch is None:
+            raise w.ProtocolError("unavailable", "Runtime is not ready")
+        demo = extensions.demo or w.DemoOptions()
+        sections = instruction_sections(
+            self.project_instructions,
+            extensions.run.instructions or demo.instructions,
+            demo.read_path if self.provider == "demo" else None,
+        )
         identity = uuid4().hex
         run = w.RunView(run_id=identity, status="running")
         user = w.MessageView(
@@ -329,30 +573,300 @@ class Controller:
             title=old.title if old.runs else prompt[:60],
             runs=old.runs + (run,),
             messages=old.messages + (user,),
+            follow_ups=old.follow_ups[1:] if consume_follow_up else old.follow_ups,
+            follow_ups_paused=False if consume_follow_up else old.follow_ups_paused,
         )
         self._commit(
             session,
             candidate,
             "run/started",
-            w.EventData(run=run, user_message=user, mutation_id=params.mutation_id),
+            w.EventData(run=run, user_message=user, mutation_id=mutation_id),
         )
-        self.run_sessions[identity] = params.session_id
+        self.run_sessions[identity] = old.session_id
+        session.steering_open = True
+        trace = w.RunTrace(
+            run_id=identity,
+            prompt=w.RecordedPrompt(
+                provider=self.provider, model=self.model, sections=sections
+            ),
+        )
+        session.active_trace = trace
+        self._retain_trace(session, trace)
         request = RunRequest(
             prompt,
-            instructions=instructions,
-            history=session.history,
+            instructions="".join(section.text for section in sections),
+            history=model_context(
+                identity, transcript_history(session.snapshot), session.memory
+            ),
             max_model_requests=16,
             max_tool_calls_per_reply=8,
+            context_window_tokens=self.context_window_tokens,
+            output_reserve_tokens=self.output_reserve_tokens,
         )
         # The memory controller schedules immediately; durable dispatch defers
         # the fork until its checkpoint commits. ManagedRuntime owns the root.
         launch = self.launch
 
         def start() -> None:
-            self.roots[identity] = launch(run_agent(request, run_id=identity))
+            diff = self.workspace_diff
+            self.roots[identity] = launch(
+                run_agent(
+                    request,
+                    run_id=identity,
+                    take_steering=lambda boundary: self.take_steering(
+                        identity, boundary
+                    ),
+                    prepare=diff.prepare(identity) if diff is not None else None,
+                )
+            )
 
         self._schedule(start)
         return w.Accepted(run_id=identity, seq=session.snapshot.seq)
+
+    def _update_follow_ups(
+        self, params: w.UpdateFollowUps
+    ) -> w.FollowUpsUpdated | w.Accepted:
+        session = self._session(params.session_id)
+        old = session.snapshot
+        queue = old.follow_ups
+        if params.action == "add":
+            if (
+                params.run_id is None
+                or old.active_run_id != params.run_id
+                or old.runs[-1].status != "running"
+            ):
+                raise w.ProtocolError(
+                    "conflict", "The run has already ended or is stopping"
+                )
+            if params.follow_up_id is not None:
+                raise w.ProtocolError(
+                    "invalid_params",
+                    "Do not supply a follow-up ID when queuing",
+                    -32602,
+                )
+            if len(queue) >= w.MAX_FOLLOW_UPS:
+                raise w.ProtocolError(
+                    "resource_exhausted", "This session's follow-up queue is full"
+                )
+            self._check_extensions(params.extensions)
+            follow_up_id = uuid4().hex
+            queue += (
+                w.FollowUp(
+                    follow_up_id=follow_up_id,
+                    text=_prompt_text(params.input),
+                    extensions=params.extensions,
+                ),
+            )
+        else:
+            if (
+                params.run_id is not None
+                or params.input
+                or params.extensions != w.Extensions()
+            ):
+                raise w.ProtocolError(
+                    "invalid_params",
+                    "Supply only the follow-up ID for this action",
+                    -32602,
+                )
+            requested = params.follow_up_id
+            if requested is None or not any(
+                item.follow_up_id == requested for item in queue
+            ):
+                raise w.ProtocolError("conflict", "This follow-up is no longer queued")
+            follow_up_id = requested
+            if params.action == "resume":
+                if (
+                    old.active_run_id is not None
+                    or queue[0].follow_up_id != follow_up_id
+                ):
+                    raise w.ProtocolError(
+                        "conflict", "Only the first follow-up can resume an idle queue"
+                    )
+                return self._begin(
+                    session,
+                    queue[0].text,
+                    queue[0].extensions,
+                    params.mutation_id,
+                    consume_follow_up=True,
+                )
+            queue = tuple(item for item in queue if item.follow_up_id != follow_up_id)
+        self._commit(
+            session,
+            msgspec.structs.replace(
+                old,
+                follow_ups=queue,
+                follow_ups_paused=bool(queue) and old.follow_ups_paused,
+            ),
+            "run/updated",
+            w.EventData(run=old.runs[-1], mutation_id=params.mutation_id),
+        )
+        return w.FollowUpsUpdated(seq=session.snapshot.seq, follow_up_id=follow_up_id)
+
+    def _steer(self, params: w.Steer) -> w.Steered:
+        session = self._session(params.session_id)
+        old = session.snapshot
+        if old.active_run_id != params.run_id or not session.steering_open:
+            raise w.ProtocolError(
+                "run_not_steerable", "This run is no longer accepting steering"
+            )
+        message = w.SteeringView(
+            message_id=uuid4().hex,
+            run_id=params.run_id,
+            text=_prompt_text(params.input),
+        )
+        self._commit(
+            session,
+            msgspec.structs.replace(old, steering=old.steering + (message,)),
+            "run/updated",
+            w.EventData(run=old.runs[-1], mutation_id=params.mutation_id),
+        )
+        return w.Steered(
+            run_id=params.run_id,
+            message_id=message.message_id,
+            seq=session.snapshot.seq,
+        )
+
+    def take_steering(
+        self, run_id: str, boundary: SteeringBoundary
+    ) -> Effect[tuple[UserMessage, ...], Never, Never]:
+        return sync(lambda: self._take_steering(run_id, boundary))
+
+    def _pending_steering(self, run_id: str) -> tuple[w.SteeringView, ...]:
+        session = self.sessions[self.run_sessions[run_id]]
+        if not self.accepting or not session.steering_open:
+            return ()
+        return tuple(
+            item for item in session.snapshot.steering if item.status == "pending"
+        )
+
+    def _take_steering(
+        self, run_id: str, boundary: SteeringBoundary
+    ) -> tuple[UserMessage, ...]:
+        session = self.sessions[self.run_sessions[run_id]]
+        pending = self._pending_steering(run_id) if boundary != "request_limit" else ()
+        if not pending:
+            if boundary != "next_request":
+                # Close admission with the final empty poll, before RunFinished.
+                session.steering_open = False
+            return ()
+        old = session.snapshot
+        messages: tuple[w.MessageView, ...] = tuple(
+            w.MessageView(
+                message_id=item.message_id,
+                run_id=run_id,
+                role="user",
+                parts=(
+                    w.TextPart(part_id=item.message_id + ":prompt", text=item.text),
+                ),
+            )
+            for item in pending
+        )
+        retained = tuple(item for item in old.steering if item.status != "pending")
+        self._commit(
+            session,
+            msgspec.structs.replace(
+                old,
+                steering=retained,
+                messages=old.messages + messages,
+            ),
+            "run/updated",
+            w.EventData(run=old.runs[-1]),
+        )
+        return tuple(UserMessage(item.message_id, item.text) for item in pending)
+
+    async def ask_question(
+        self, run_id: str, call_id: str, prompt: QuestionPrompt
+    ) -> str | ToolError:
+        question = w.QuestionView(
+            question_id=uuid4().hex,
+            run_id=run_id,
+            tool_call_id=run_id + ":" + call_id,
+            question=prompt.question,
+            options=prompt.options,
+        )
+        waiter: asyncio.Future[str] = asyncio.Future()
+        try:
+            await self._open_question(question, waiter)
+            return await waiter
+        except w.ProtocolError as error:
+            return ToolError(error.message)
+        finally:
+            self._question_waiters.pop(question.question_id, None)
+
+    async def _open_question(
+        self, question: w.QuestionView, waiter: asyncio.Future[str]
+    ) -> None:
+        self._project_question(question, waiter)
+
+    def _project_question(
+        self, question: w.QuestionView, waiter: asyncio.Future[str]
+    ) -> None:
+        session_id = self.run_sessions.get(question.run_id)
+        if session_id is None:
+            raise w.ProtocolError("not_found", "Run is no longer active")
+        session = self._session(session_id)
+        old = session.snapshot
+        run = old.runs[-1]
+        if (
+            run.run_id != question.run_id
+            or run.status != "running"
+            or old.question is not None
+        ):
+            raise w.ProtocolError("conflict", "Run cannot open another question")
+        if not any(
+            tool.tool_call_id == question.tool_call_id and tool.status == "running"
+            for tool in old.tools
+        ):
+            raise w.ProtocolError("conflict", "Question tool call is no longer active")
+        self._commit(
+            session,
+            msgspec.structs.replace(old, question=question),
+            "run/updated",
+            w.EventData(run=run),
+        )
+        self._schedule(
+            lambda: self._question_waiters.__setitem__(question.question_id, waiter)
+        )
+
+    def _answer_question(self, params: w.AnswerQuestion) -> w.QuestionAnswered:
+        session = self._session(params.session_id)
+        old = session.snapshot
+        question = old.question
+        waiter = self._question_waiters.get(params.question_id)
+        if (
+            question is None
+            or question.question_id != params.question_id
+            or question.run_id != params.run_id
+            or waiter is None
+            or waiter.done()
+        ):
+            raise w.ProtocolError(
+                "conflict", "This question is no longer waiting for an answer"
+            )
+        answer = _prompt_text((w.TextInput(text=params.answer),))
+        tools = tuple(
+            msgspec.structs.replace(tool, output=w.TextOutput(text=answer))
+            if tool.tool_call_id == question.tool_call_id
+            else tool
+            for tool in old.tools
+        )
+        self._commit(
+            session,
+            msgspec.structs.replace(old, question=None, tools=tools),
+            "run/updated",
+            w.EventData(run=old.runs[-1], mutation_id=params.mutation_id),
+        )
+
+        def resume() -> None:
+            if not waiter.done():
+                waiter.set_result(answer)
+
+        self._schedule(resume)
+        return w.QuestionAnswered(
+            run_id=params.run_id,
+            question_id=params.question_id,
+            seq=session.snapshot.seq,
+        )
 
     def _cancel(self, params: w.Cancel) -> w.Cancelled:
         session = self._session(params.session_id)
@@ -372,10 +886,19 @@ class Controller:
             runs: tuple[w.RunView, ...] = tuple(
                 run if r.run_id == run.run_id else r for r in session.snapshot.runs
             )
-            candidate = msgspec.structs.replace(session.snapshot, runs=runs)
+            candidate = msgspec.structs.replace(
+                session.snapshot,
+                runs=runs,
+                question=None,
+                follow_ups_paused=bool(session.snapshot.follow_ups),
+            )
             self._commit(
                 session, candidate, "run/updated", w.EventData(run=run), terminal=True
             )
+            session.steering_open = False
+            jobs = self.background_jobs
+            if jobs is not None:
+                self._schedule(lambda: jobs.stop_run(params.run_id))
             root = self.roots.get(run.run_id)
             interrupt = self.interrupt
             if root is not None and interrupt is not None:
@@ -414,8 +937,21 @@ class Controller:
 
     def close(self) -> None:
         self.accepting = False
+        if self.background_jobs is not None:
+            self.background_jobs.request_shutdown()
+        if self.workspace_diff is not None:
+            self.workspace_diff.close()
         for identity in tuple(self.subscriptions):
             self.close_subscription(identity)
+
+    def active_session_for_run(self, run_id: str) -> str | None:
+        session_id = self.run_sessions.get(run_id)
+        if not self.accepting or session_id is None:
+            return None
+        snapshot = self.sessions[session_id].snapshot
+        if snapshot.active_run_id == run_id and snapshot.runs[-1].status == "running":
+            return session_id
+        return None
 
     def _commit(
         self,
@@ -427,13 +963,70 @@ class Controller:
         terminal: bool = False,
     ) -> None:
         candidate = msgspec.structs.replace(candidate, seq=session.snapshot.seq + 1)
+        candidate, archived = self._trim_snapshot(candidate)
         # Reserve headroom for cancellation/terminal cleanup views.
         if len(msgspec.json.encode(candidate)) > (524288 if terminal else 491520):
             if terminal:
                 raise RuntimeError("Terminal snapshot exceeded reserved capacity")
             raise ResourceLimit("Session retained-state budget exhausted")
         session.snapshot = candidate
+        for entry in archived:
+            older = run_history(
+                entry.run,
+                entry.messages,
+                {tool.tool_call_id: tool for tool in entry.tools},
+            )
+            session.memory = extend_memory(session.memory, older)
+            self._archive_run(session, entry)
         self._publish(candidate, event_type, data)
+
+    @staticmethod
+    def _trim_snapshot(snapshot: w.Snapshot) -> tuple[w.Snapshot, list[w.ArchivedRun]]:
+        archived: list[w.ArchivedRun] = []
+        # Always keep the latest run intact. Older runs can leave the live
+        # snapshot as soon as it grows, even during a streamed response.
+        while len(snapshot.runs) > 1 and (
+            len(snapshot.runs) > 12 or len(msgspec.json.encode(snapshot)) > 262144
+        ):
+            run = snapshot.runs[0]
+            ordinal = snapshot.archived_runs + 1
+            messages = tuple(
+                item for item in snapshot.messages if item.run_id == run.run_id
+            )
+            tools = tuple(item for item in snapshot.tools if item.run_id == run.run_id)
+            steering = tuple(
+                item for item in snapshot.steering if item.run_id == run.run_id
+            )
+            archived.append(
+                w.ArchivedRun(
+                    ordinal=ordinal,
+                    run=run,
+                    messages=messages,
+                    tools=tools,
+                    steering=steering,
+                )
+            )
+            remaining_messages = tuple(
+                item for item in snapshot.messages if item.run_id != run.run_id
+            )
+            remaining_tools = tuple(
+                item for item in snapshot.tools if item.run_id != run.run_id
+            )
+            remaining_steering = tuple(
+                item for item in snapshot.steering if item.run_id != run.run_id
+            )
+            snapshot = msgspec.structs.replace(
+                snapshot,
+                archived_runs=ordinal,
+                runs=snapshot.runs[1:],
+                messages=remaining_messages,
+                tools=remaining_tools,
+                steering=remaining_steering,
+            )
+        return snapshot, archived
+
+    def _archive_run(self, session: Session, entry: w.ArchivedRun) -> None:
+        session.archive.append(entry)
 
     def _schedule(self, action: Callable[[], None]) -> None:
         action()
@@ -471,7 +1064,23 @@ class Controller:
             return
         session = self.sessions[identity]
         old = session.snapshot
-        if isinstance(event, MessageStarted):
+        if isinstance(event, ModelStarted) and event.request is not None:
+            trace = session.active_trace
+            if trace is None or trace.run_id != event.run_id:
+                raise RuntimeError("Model request has no active run trace")
+            updated = record_request(trace, event)
+            run = msgspec.structs.replace(
+                old.runs[-1], model_requests=event.request_index
+            )
+            self._commit(
+                session,
+                msgspec.structs.replace(old, runs=old.runs[:-1] + (run,)),
+                "run/updated",
+                w.EventData(run=run),
+            )
+            session.active_trace = updated
+            self._retain_trace(session, updated)
+        elif isinstance(event, MessageStarted):
             view = w.MessageView(
                 message_id=event.message_id,
                 run_id=event.run_id,
@@ -490,7 +1099,7 @@ class Controller:
             self._commit(
                 session,
                 msgspec.structs.replace(
-                    session.snapshot, messages=old.messages + (view,)
+                    session.snapshot, messages=_messages_with(session.snapshot, view)
                 ),
                 "message/part_started",
                 w.EventData(message_id=event.message_id, part=part),
@@ -609,7 +1218,6 @@ class Controller:
                 if self.provider != "demo"
                 else None,
             )
-            session.history = event.outcome.value.messages
         else:
             cause = event.outcome.cause
             if cause.has_interrupts_only:
@@ -620,6 +1228,7 @@ class Controller:
                 )
             else:
                 reason = "internal_error"
+                details = ""
                 for item in cause.reasons:
                     if isinstance(item, DieReason) and isinstance(
                         item.defect, ResourceLimit
@@ -632,13 +1241,21 @@ class Controller:
                             reason = "request_limit"
                         elif isinstance(item.error, IncompleteResponse):
                             reason = "incomplete_response"
+                        elif isinstance(item.error, ContextWindowExceeded):
+                            reason = "context_limit"
+                            details = (
+                                f"The required input is estimated at {item.error.estimated_input_tokens:,} tokens "
+                                f"against a budget of {item.error.input_budget_tokens:,}. "
+                                "Increase --context-window or reduce the required context."
+                            )
                 run = w.RunView(
                     run_id=event.run_id,
                     status="failed",
                     stop_reason=reason,
                     error=w.Failure(
                         kind=reason,
-                        message="The run ended with " + reason.replace("_", " "),
+                        message=details
+                        or "The run ended with " + reason.replace("_", " "),
                     ),
                 )
         old = session.snapshot
@@ -682,10 +1299,42 @@ class Controller:
             run if r.run_id == event.run_id else r for r in old.runs
         )
         candidate = msgspec.structs.replace(
-            old, active_run_id=None, tools=tools, runs=runs
+            old,
+            active_run_id=None,
+            question=None,
+            tools=tools,
+            runs=runs,
+            steering=w.settle_steering(old, event.run_id),
+            follow_ups_paused=bool(old.follow_ups)
+            and (
+                old.follow_ups_paused or run.status != "completed" or not self.accepting
+            ),
         )
         self._commit(
             session, candidate, "run/finished", w.EventData(run=run), terminal=True
         )
         self.roots.pop(event.run_id, None)
         self.run_sessions.pop(event.run_id, None)
+        session.steering_open = False
+        session.active_trace = None
+        diff = self.workspace_diff
+        if diff is not None:
+            self._schedule(lambda: diff.finish(event.run_id))
+        if candidate.follow_ups and not candidate.follow_ups_paused:
+            follow_up = candidate.follow_ups[0]
+            try:
+                self._begin(
+                    session,
+                    follow_up.text,
+                    follow_up.extensions,
+                    None,
+                    consume_follow_up=True,
+                )
+            except ResourceLimit:
+                self._commit(
+                    session,
+                    msgspec.structs.replace(session.snapshot, follow_ups_paused=True),
+                    "run/updated",
+                    w.EventData(run=run),
+                    terminal=True,
+                )

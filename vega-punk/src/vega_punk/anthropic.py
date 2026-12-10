@@ -12,6 +12,7 @@ from eppect import Effect, Exit, Layer, acquire_release, fail, from_awaitable
 from vega_punk.domain import (
     AssistantMessage,
     ModelError,
+    ModelFormat,
     ModelReply,
     ModelRequest,
     ModelUsage,
@@ -121,22 +122,29 @@ def encode_request(config: AnthropicConfig, request: ModelRequest) -> bytes:
         if isinstance(entry, UserMessage):
             if pending:
                 raise ValueError("Tool results must immediately follow their calls")
-            messages.append(Message("user", (Text(entry.content),)))
+            # When steering follows tool use, keep the result blocks first in
+            # the same user message. Consecutive steering inputs retain order.
+            blocks: tuple[Block, ...] = (Text(entry.content),)
+            if messages and messages[-1].role == "user":
+                blocks = messages.pop().content + blocks
+            messages.append(Message("user", blocks))
         elif isinstance(entry, AssistantMessage):
             if pending:
                 raise ValueError("Missing tool results")
-            blocks: list[Block] = [Text(entry.content)] if entry.content else []
+            assistant_blocks: list[Block] = (
+                [Text(entry.content)] if entry.content else []
+            )
             for call in entry.tool_calls:
                 if not call.call_id or not call.name or call.call_id in seen:
                     raise ValueError("Invalid tool identity in history")
                 seen.add(call.call_id)
                 pending[call.call_id] = call.name
-                blocks.append(
+                assistant_blocks.append(
                     ToolUse(call.call_id, call.name, _object(call.arguments_json))
                 )
-            if not blocks:
+            if not assistant_blocks:
                 raise ValueError("Empty assistant message")
-            messages.append(Message("assistant", tuple(blocks)))
+            messages.append(Message("assistant", tuple(assistant_blocks)))
         else:
             if pending.pop(entry.call_id, None) != entry.name:
                 raise ValueError("Unmatched tool result")
@@ -213,6 +221,10 @@ class AnthropicModel:
     request_headers: Callable[[ModelRequest], dict[str, str]] | None = field(
         default=None, repr=False
     )
+
+    @property
+    def request_format(self) -> ModelFormat:
+        return "anthropic_messages"
 
     def headers(self, request: ModelRequest) -> dict[str, str]:
         if self.request_headers is not None:

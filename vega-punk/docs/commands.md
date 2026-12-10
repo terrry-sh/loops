@@ -1,46 +1,49 @@
 # Command execution
 
-Start the local server with explicit command authorization:
+Vega-punk's terminal and web commands register `bash`, `bash_job`, `monitor`,
+and `run_command` by default on POSIX. Start with a live model to run commands
+from a task.
 
 ```sh
-just serve --provider anthropic --model YOUR_MODEL_ID --allow-edits --allow-commands
+just serve --provider anthropic --model YOUR_MODEL_ID
 ```
 
---allow-commands registers run_command. It is independent of --allow-edits,
-which controls registration of edit_file/create_file. Commands have the host
-user's filesystem and network access and can change files even when dedicated
-edit tools are disabled. This is not a sandbox or a command allowlist.
-
-The default server registers neither commands nor edit tools. Task text and RPC
-options cannot expand its policy. Initialization advertises host_commands when
-command execution is enabled, file_edits separately, and command_timeout_seconds.
-The app displays host command access explicitly rather than a read-only label.
-There is no per-command approval flow in this slice.
+Use `--no-commands` to disable the command tools, or `--allow-commands` to
+enable them explicitly. Commands run with the host user's filesystem and
+network permissions. Python callers enable the command tools
+through `WorkspacePolicy(allow_commands=True)`. Both frontends display when
+host command execution is enabled.
 
 ## Arguments and results
 
-run_command accepts:
+`bash` accepts a nonempty `command` string and runs it using non-interactive
+Bash. Use it for pipelines, redirection, variables, and compound commands.
 
-- argv: one through 128 strings, with a nonempty executable and at most 8192
-  total UTF-8 bytes including argument separators.
-- cwd: optional workspace-relative working directory, default ".". It must resolve
-  to a directory inside the configured workspace.
-- timeout_seconds: optional positive deadline no greater than the server limit.
+```json
+{"command":"git status --short && python -m unittest","cwd":"."}
+```
+
+`run_command` accepts `argv`, with one through 128 strings and a nonempty
+executable. It passes the argument vector directly to the process.
+
+Both command tools accept the following optional fields.
+
+- `cwd` is a workspace-relative working directory and defaults to `.`.
+- `timeout_seconds` is a positive deadline within the server limit.
 
 Unknown/duplicate fields, malformed Unicode, NULs, invalid paths, non-finite
-numbers, and oversized arguments are rejected before process creation. There is
-no env argument. JSON arguments are limited to 64 KiB.
-
-The tool uses argv directly with no implicit shell. Shell syntax is literal
-unless argv explicitly invokes a shell. stdin is closed via DEVNULL; there is
-no interactive terminal, PTY, or live stdout protocol yet.
+numbers, and oversized arguments are rejected before process creation.
+The JSON arguments are capped at 64 KiB, and arguments passed to the process
+are capped at 8192 UTF-8 bytes including separators. The tools use closed stdin
+and capture output for the tool result. Bash starts without loading profile or
+rc files.
 
 The default deadline is 60 seconds, configurable up to 3600 with
---command-timeout. Waiting for the shared process slot counts toward it. One
-command executes at a time per registered workspace tool instance. A model can
-request a smaller deadline, but cannot raise the configured limit.
+`--command-timeout`. Foreground commands share one process slot per workspace,
+and waiting for that slot counts toward the deadline. A model can request a
+smaller deadline, up to the configured maximum.
 
-Combined retained stdout/stderr is capped at 16 KiB by default. Overflow
+Foreground output capture is capped at 16 KiB by default. Overflow
 terminates the process group and returns a failed tool observation with retained,
 truncated output. Both pipes are consumed concurrently through a bounded asyncio
 protocol; excess bytes are not buffered in a growing list. Invalid output UTF-8
@@ -53,10 +56,44 @@ errors, not model failures. The model can inspect a failed check and continue.
 Nothing is automatically retried. The existing GUI tool cards display output
 without HTML interpretation.
 
+## Background Bash
+
+Use `background: true` to start a job and get its ID immediately. The job has
+its own execution slot and can keep running while the agent uses Bash in the
+foreground. The default job deadline is one hour. Set `--background-timeout`
+to a positive number of seconds up to 86400. A job can request a shorter
+`timeout_seconds`.
+
+```json
+{"command":"npm run dev","cwd":".","background":true}
+```
+
+Pass the job ID to `bash_job` for `status`, `output`, `wait`, or `stop`.
+`list` shows the current session's jobs. `wait` returns after at most 10 seconds
+and includes recent output. `stop` waits for process cleanup. The backend
+keeps the latest 8 KiB of each output stream and reports whether earlier output
+was dropped. It allows up to four active jobs and retains up to 32 job records.
+
+`monitor` watches an existing job for exit or for a literal substring on
+stdout or stderr. It checks retained output and then watches new output for
+the duration of the call. The result's `event` is `match`, `exit`, or `timeout`.
+A timeout leaves the job running. Pass `wait_seconds` to set a deadline up to
+10 seconds. It defaults to five seconds.
+
+```json
+{"job_id":"JOB_ID","contains":"Listening on","wait_seconds":10}
+```
+
+Jobs are available across turns and frontend reconnects to the same backend.
+Cancelling an active run stops the jobs started in that run. Deleting a session
+stops its jobs. Normal backend shutdown stops all jobs and joins cleanup. A new
+backend starts with an empty job list. Saved transcripts keep job receipts and
+any output the agent already retrieved.
+
 ## Lifetime and environment
 
 A new POSIX process group owns the command and ordinary descendants. On timeout,
-overflow, cancellation, or completion, cleanup sends SIGTERM to any remaining
+foreground output overflow, cancellation, or completion, cleanup sends SIGTERM to any remaining
 group, allows a 200 ms grace period, then sends SIGKILL. It joins leader exit,
 closes pipes, and waits for transport completion. This includes background
 children left after the leader exits. Process creation and cleanup are shielded
@@ -72,10 +109,17 @@ hanging the adapter; it does not terminate that escaped process.
 Stop does not undo command side effects. If interruption prevents delivery of the
 tool result, its view becomes unknown after cleanup. Inspect workspace/process
 state before asking for a retry. Runtime disposal also joins running commands.
-This initial implementation requires POSIX process groups and a single asyncio
-runtime for a shared RunCommand instance.
+The command tools use POSIX process groups in a shared asyncio runtime.
 
 The inherited environment contains only PATH, HOME, TMPDIR, LANG, LC_ALL,
 LC_CTYPE, and TZ when present, plus TERM=dumb. Provider keys and arbitrary host
 variables are not forwarded. This reduces accidental inheritance, not host access:
 a permitted command can still read files or explicitly start a shell.
+
+## Fetching web pages
+
+`webfetch` takes a `url` and returns text prefixed with the final URL. It
+supports HTML, Markdown, plain text, JSON, and XML. HTML is converted to text.
+The tool checks redirect destinations, connects to public addresses only, and
+caps the returned text at 16 KiB. Use `--no-webfetch` to disable it for either
+frontend. Python callers enable it with `WorkspacePolicy(allow_webfetch=True)`.

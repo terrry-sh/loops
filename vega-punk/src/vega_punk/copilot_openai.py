@@ -11,6 +11,7 @@ from vega_punk.anthropic import MAX_BODY, Count, _object
 from vega_punk.domain import (
     AssistantMessage,
     ModelError,
+    ModelFormat,
     ModelReply,
     ModelRequest,
     ModelUsage,
@@ -389,6 +390,10 @@ class CopilotOpenAIModel:
     config: CopilotConfig
     endpoint: str
     route: Literal["/chat/completions", "/responses"]
+
+    @property
+    def request_format(self) -> ModelFormat:
+        return "responses" if self.route == "/responses" else "chat_completions"
 
     def generate(self, request: ModelRequest) -> Effect[ModelReply, ModelError, Never]:
         return self.stream(request, lambda _: succeed(None))

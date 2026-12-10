@@ -48,8 +48,11 @@ The backend remains bound to loopback. In live mode the browser shows the model
 ID, hides the demo file selector, sends prompt/instructions normally, and streams responses while showing
 successful-run token usage in Activity. The model may choose the registered
 read_file tool. Add --allow-edits to register edit_file and create_file; see
-[workspace edit semantics](workspace-edits.md). Add --allow-commands for [bounded host command execution](commands.md). Prompts, successful
-conversation history, and tool results leave the machine for the provider.
+[workspace edit semantics](workspace-edits.md). The CLI enables Bash and argv tools
+on POSIX by default. [Host command execution](commands.md)
+
+Prompts, successful conversation history, and tool results leave the machine
+for the provider.
 
 Initialization advertises provider/model and the vega.run instructions extension.
 The vega.demo extension is advertised and accepted only in demo mode.

@@ -1,91 +1,95 @@
-# Session checkpoints
+# Saved sessions
 
-Session persistence is opt-in. Build the Astro app, then start the backend with an
-explicit checkpoint path in an existing private directory:
+The terminal and web commands save sessions in SQLite by default. Vega-punk
+uses `XDG_STATE_HOME/vega-punk/sessions` when `XDG_STATE_HOME` is an absolute
+path, and `~/.local/state/vega-punk/sessions` otherwise. Each database is keyed
+by the canonical workspace path, provider, and Copilot account host if applicable.
+You can change models within that namespace and continue a saved session.
 
-```sh
-just serve --state-file /path/to/vega-punk-sessions.json
-```
+Pass `--state-file /path/to/sessions.sqlite3` on both launches to choose a
+specific file in an existing directory. Use `--ephemeral` for in-memory sessions.
+Python callers can pass `state_file` to `open_workspace` to opt into persistence.
+The store uses a POSIX file lock, and one backend holds it at a time. Close the TUI before opening the
+same database in the web backend, or close the web backend before opening the TUI.
 
-The default remains process-local. No database, new dependency, background agent,
-or automatic task resubmission is introduced. Add the usual provider/model and
-tool-policy flags on every startup; saved history does not grant tool permissions.
+## Recent conversation and archives
 
-Initialization advertises durable_sessions and storage_status. The browser keeps
-the selected session ID across a durable backend restart, requests a fresh snapshot,
-and shows a recovery notice. Enter the newly printed bearer token after restart;
-tokens and instance mutation IDs are not restored.
+The live view retains up to 12 recent runs and rolls older runs out sooner as
+the view grows. **History** pages through the archived messages, results, and
+undelivered steering. Archives stay with the session until it is deleted.
 
-SessionStore stores immutable snapshots plus the complete provider-independent
-history used for subsequent requests. The histories use tagged user/assistant/
-tool-result records and explicit tool-call records, separate from the GUI schema.
-Format version 1 validates history against completed text/tool projections;
-future opaque provider continuation data requires an explicit format evolution.
+Enable `session_search` with `--extra-tool session_search`. It searches prior
+messages and tool output in the current session by default. Pass `session_id`
+to search another saved session in the same workspace. Search returns matching
+run IDs and excerpts from both recent and archived runs. Pass `next_before` as
+the next request's `before` to continue through older history. The tool uses
+the existing session store, including sessions saved before it was introduced.
 
-A checkpoint is bound to the canonical workspace path, provider, and explicit
-model ID. Copilot checkpoints also bind to the GitHub account host. A mismatch,
-unsupported version, corrupt JSON, duplicate keys, invalid
-references/history, or exceeded bounds fails instead of silently dropping data.
-Limits remain 16 sessions, 32 runs/session, 512 KiB snapshots, and 32 MiB for the
-whole checkpoint.
+New turns start with complete retained successful runs and up to 8 KiB of
+older excerpts. Before each model call, the agent estimates input tokens,
+including instructions and tools, and reserves the configured model output.
+The CLI defaults to a 32,768-token context window. Set `--context-window` for
+the model in use. Compaction retains the task and latest exchange, replaces
+older messages with local excerpts, and can shorten a large tool result in the
+model request. Keeping each tool call with its results preserves correlation.
+The full original transcript stays in storage. The request inspector shows
+which projection reached the model and its estimated token budget.
 
-The file is atomically replaced in its existing parent directory. Staged data and
-the containing directory are synced, and new checkpoint files use mode 0600.
-A companion .lock file holds a nonblocking POSIX exclusive lock for the store's
-lifetime, preventing two servers from using one file concurrently. Symlink files
-and non-regular checkpoint/lock files are rejected. Store operations serialize,
-run in joined worker threads, and do not leave an OS operation running after
-caller cancellation. Cancellation may still commit a complete checkpoint.
+Each new run records its instruction sections, then saves the input of each
+prepared model request before calling the adapter. Later requests store only
+the added messages and any changed tool declarations. The trace follows the
+run into **History**, including after a restart or an edit to `AGENTS.md`.
+It records Vega-punk's inputs and provider/model metadata. Provider auth
+headers and API keys are outside the captured request data. Older runs show
+request details as unavailable.
 
-recover_session preserves completed history and stable session IDs. An active
-run becomes failed with backend_restarted, active_run_id is cleared, partial
-streaming messages become interrupted, queued tools become cancelled, and
-running tools become unknown. Its sequence advances once. No model/tool work is
-scheduled by recovery; incomplete groups never enter continuation history.
+## Follow-ups, forks, and export
 
-Conversation and tool data are stored in plaintext, and may contain sensitive
-content. The format adds no credential, bearer-token, subscription, fiber, or
-authorization-grant fields. Runtime authorization must be supplied anew. Atomic replacement and locking require
-POSIX/local filesystem semantics. This is not encryption, a backup system, or
-exactly-once side-effect recovery. A failure after replacement can leave a newer
-checkpoint even if the caller did not receive success.
+Follow-ups are stored with their prompt and run options. After a successful
+run, its terminal status and the admission of the next follow-up commit in the
+same transaction. Cancelling, a failure, or recovery pauses unstarted
+follow-ups. Resume the queue explicitly to start the next one.
 
-Tests use actual completed agent transcripts and temporary files. They cover
-round trips, crash-state reconciliation, lock contention/double entry, schema
-and identity rejection, failed replacement cleanup, joined cancellation, and
-symlink rejection.
+Fork through any finished run, including one in **History**. The new session
+contains the transcript and request inspections through that run and records
+its source session and run. Pending follow-ups stay in the source session.
+Forking copies session history, and both sessions still use the same workspace
+files.
 
-## Commit and execution boundaries
+Export through a finished run to download a versioned JSONL file. It contains a
+session header, each included run with its messages and tool results, and any
+saved model-request traces. Exports contain conversation and project prompt
+text. In the terminal, choose a path for the export. The browser downloads it.
 
-The persistent controller serializes RPC and event transactions. Session creation/deletion,
-run admission, cancellation, completed model messages, tool start/result, and
-terminal outcomes await an atomic checkpoint before publication or the next
-scheduled action. A tool-start checkpoint precedes the tool effect. Snapshot,
-history, and mutation-cache updates roll back together if saving fails. Run roots
-launch only after durable admission; duplicate mutations in the same process
-return the original result. A disconnected/cancelled HTTP observer joins its
-accepted transaction and does not cancel or resubmit the agent.
+## Migration, recovery, and backup
 
-Stream starts, text deltas, and model-request counts are previews in memory until
-the next saved boundary. Abrupt process loss can discard that preview text.
-Graceful shutdown stops admissions/observers, joins HTTP transactions, then
-interrupts agent roots and saves terminal views after their owned cleanup,
-keeping the store locked/open throughout. No checkpoint is written per token.
+If you used `--state-file` with a legacy JSON checkpoint, pass that same path
+again. Vega-punk validates the file and leaves a byte-for-byte sibling backup
+named `<file>.v1-<id>.json` before atomically replacing the original path with
+SQLite. Session and run IDs stay the same. The path may still end in `.json`.
+Existing SQLite stores add the request-inspection table in a transaction.
 
-On a checkpoint failure the controller rolls back its pending projection,
-closes observers, interrupts owned roots, rejects further work with
-storage_unavailable, reports storage_status=failed, and returns 503 readiness.
-Initialize remains available for diagnosis. Restart reconciles the last checkpoint;
-there is no in-process retry or tool replay. A result-save failure can therefore
-leave an executed tool marked unknown on recovery. A failure after atomic
-replacement may leave newer state on disk than the rollback in memory.
+Recovery preserves saved transcripts and marks an unfinished run as interrupted.
+Pending steering remains visible as undelivered. A tool that was running at
+the point of interruption is marked unknown, and recovery schedules no work.
+The browser needs the new access token after a backend restart.
 
-Only successful, complete run transcripts become subsequent model context.
-Failed/cancelled/interrupted runs remain visible without entering that history.
-Session/run retention limits persist across restarts. [Delete an idle session](session-lifecycle.md)
-to remove its complete transcript/history and free capacity. Archival and context
-pruning are not implemented. Use a separate checkpoint for a fresh store.
+For a backup, close the backend and copy the database file or the entire
+default sessions directory. Databases and legacy backups contain plaintext
+conversation and tool data. Preserve the canonical workspace path when moving
+a backup to another installation. The store checks the workspace and provider
+identity on open.
 
-Integration tests exercise real HTTP stop/restart and lock ownership, restored
-context, paused disk admission versus observers, cancelled request ownership,
-disk failure before and after tool execution, and joined streaming shutdown.
+## Commit boundaries
+
+SQLite commits each archive move and its corresponding live-view update together.
+Run admission, steering, completed model messages, tool start/result, and terminal
+outcomes checkpoint before publication or the next scheduled action. A tool-start
+checkpoint precedes the tool effect. Uncommitted token previews can be lost on an
+abrupt restart. If archive rotation occurs during streaming, that rotation and
+its snapshot are committed before publication.
+
+A storage failure rolls back pending changes and stops admission and owned runs.
+The backend reports `storage_status: failed` so clients can reconnect after storage
+is available. Restart reconciles the last committed state and leaves any ambiguous
+side effects for review.

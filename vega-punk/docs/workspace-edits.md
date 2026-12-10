@@ -1,9 +1,18 @@
 # Workspace edits
 
-The server registers read_file by default.
-The separate --allow-commands capability grants broader host access; see
-[command execution](commands.md). File-edit policy does not constrain enabled commands. Start with --allow-edits to register
-edit_file and create_file as well:
+`--extra-tool diff` enables a read-only comparison against a snapshot taken
+before the run's first model request. It includes changes to tracked files and
+non-ignored untracked files in a Git workspace, including changes made through
+Bash. Call `diff` without arguments for a list of changed paths or provide
+`path` for a unified text diff of one file. The Git index is left untouched.
+The tool captures regular files up to its snapshot limits and reports incomplete
+coverage or a truncated preview in its response. The baseline lasts for the
+current run.
+
+The CLI enables `edit`, `write`, and `patch` by default on POSIX. Pass
+`--no-edits` to disable dedicated edits or `--allow-edits` to enable them
+explicitly. Use `--no-commands` to disable shell access as well.
+[Command execution](commands.md)
 
 ```sh
 just serve --provider anthropic --model YOUR_MODEL_ID --allow-edits
@@ -11,25 +20,33 @@ just serve --provider anthropic --model YOUR_MODEL_ID --allow-edits
 
 This is a backend-owned capability for the configured workspace and all its
 sessions. The browser and model cannot enable it through a task or RPC option.
-Initialization advertises execution_policy as read_only or workspace_edits,
-the terminal prints it, and the app displays it beside the model. The existing
+Initialization advertises `file_edits` separately from the host command policy.
+The terminal and web app display the active policy. The existing
 loopback listener and bearer token still apply. There is no per-edit approval
 flow in this slice; approvals remains false.
 
 ## Tool behavior
 
-edit_file takes exactly path, old_text, and new_text string fields. It replaces
-one unique exact occurrence in an existing UTF-8 regular file. Missing or
+`edit` and `edit_file` take exactly `path`, `old_text`, and `new_text` string
+fields. They replace one unique exact occurrence in an existing UTF-8 regular
+file. Missing or
 ambiguous matches (including overlapping occurrences) fail as tool observations.
 Empty old_text and identical replacements fail. Read the file and include enough
 context before editing. UTF-8 bytes and line endings outside the match remain
 unchanged; ordinary executable/permission bits are preserved.
 
-create_file takes exactly path and content string fields. Its parent directory
-must already exist. It publishes a new file atomically and fails if the
-destination exists, even if another writer creates it during staging. New files
-use owner-only permissions. Neither tool creates directories, deletes files, or
-edits Git metadata.
+`write` takes `path` and `content` and writes the entire UTF-8 file, creating
+it if needed. `create_file` accepts the same fields and requires a new file.
+The parent directory must already exist. Creation publishes a new file
+atomically and fails if another writer creates the destination during staging.
+New files use owner-only permissions.
+
+`patch` takes a `changes` array with up to 16 distinct paths. Each change has
+a `path` and an `operation`. Use `new_text` for `create`, both `old_text` and
+`new_text` for `edit`, and the complete expected `old_text` for `delete`.
+The tool checks every change before modifying files and returns the applied
+paths. It commits each file individually, so a late error or cancellation can
+leave earlier changes in place.
 
 The web server uses a 16 KiB file/result size limit, consistent with read_file.
 Headless callers can construct WorkspaceFiles with another positive bound
@@ -39,8 +56,9 @@ Git metadata paths. Symlink components are rejected using POSIX descriptor
 relative operations with no-follow flags. Non-regular files, read-only files,
 special permission bits, non-UTF-8 input, and oversized results fail.
 
-Both tools return a JSON receipt with path, created, before_sha256 (null for a
-new file), after_sha256, bytes_written, diff, and diff_truncated. The diff is a
+`edit`, `write`, `edit_file`, and `create_file` return a JSON receipt with
+`path`, `created`, `before_sha256` (null for a new file), `after_sha256`,
+`bytes_written`, `diff`, and `diff_truncated`. The diff is a
 human-readable preview capped at 8 KiB of UTF-8, not an applyable patch or full
 metadata backup. The app validates this projection and renders text safely.
 Read the file again when a complete result is needed.

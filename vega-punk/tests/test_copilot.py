@@ -6,6 +6,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+import msgspec
 from aiohttp import ClientSession, web
 
 from vega_punk import wire as w
@@ -130,7 +131,16 @@ class CopilotTest(IsolatedAsyncioTestCase):
             with self.subTest(route=route, github_host=github_host):
                 await self._round_trip(route, github_host, api_host)
 
-    async def _round_trip(self, route: str, github_host: str, api_host: str) -> None:
+    async def test_steering_is_sent_after_copilot_tool_results(self) -> None:
+        for route in ("/chat/completions", "/responses", "/v1/messages"):
+            with self.subTest(route=route):
+                await self._round_trip(
+                    route, "github.com", "api.individual.githubcopilot.com", steer=True
+                )
+
+    async def _round_trip(
+        self, route: str, github_host: str, api_host: str, *, steer: bool = False
+    ) -> None:
         requests: list[dict] = []
         request_headers: list[dict] = []
         destinations: list[str] = []
@@ -138,6 +148,8 @@ class CopilotTest(IsolatedAsyncioTestCase):
         account_url = f"https://api.{github_host}{account_path}"
         catalog_url = f"https://{api_host}/models"
         inference_url = f"https://{api_host}{route}"
+        steering_text = "Only summarize the file from here"
+        initial_request, release_reply = asyncio.Event(), asyncio.Event()
 
         async def account(request: web.Request) -> web.Response:
             request_headers.append(dict(request.headers))
@@ -154,6 +166,9 @@ class CopilotTest(IsolatedAsyncioTestCase):
         async def inference(request: web.Request) -> web.Response:
             requests.append(await request.json())
             request_headers.append(dict(request.headers))
+            if steer and len(requests) == 1:
+                initial_request.set()
+                await asyncio.wait_for(release_reply.wait(), timeout=5)
             return web.Response(
                 text=_events(route, len(requests) == 1),
                 content_type="text/event-stream",
@@ -200,15 +215,35 @@ class CopilotTest(IsolatedAsyncioTestCase):
                         )
                     )
                     assert isinstance(created, w.Created)
-                    await controller.mutate(
+                    started = await controller.mutate(
                         w.Start(
                             server_instance_id=controller.instance_id,
                             mutation_id="start",
                             session_id=created.session_id,
                             expected_seq=0,
                             input=(w.TextInput(text="Read marker.txt"),),
+                            extensions=w.Extensions(
+                                run=w.RunOptions(
+                                    instructions="Use the fixture instructions."
+                                )
+                            ),
                         )
                     )
+                    if steer:
+                        assert isinstance(started, w.Accepted)
+                        await asyncio.wait_for(initial_request.wait(), timeout=5)
+                        try:
+                            await controller.mutate(
+                                w.Steer(
+                                    server_instance_id=controller.instance_id,
+                                    mutation_id="steer",
+                                    session_id=created.session_id,
+                                    run_id=started.run_id,
+                                    input=(w.TextInput(text=steering_text),),
+                                )
+                            )
+                        finally:
+                            release_reply.set()
                     async with asyncio.timeout(5):
                         while True:
                             (snapshot,) = await controller.snapshots()
@@ -222,6 +257,27 @@ class CopilotTest(IsolatedAsyncioTestCase):
                     self.assertEqual(tool.status, "succeeded")
                     assert tool.output is not None
                     self.assertEqual(tool.output.text, CONTENT)
+                    inspection = await controller.run_inspection(
+                        w.InspectRun(
+                            session_id=created.session_id,
+                            run_id=snapshot.runs[-1].run_id,
+                        )
+                    )
+                    assert (
+                        inspection.request is not None and inspection.prompt is not None
+                    )
+                    self.assertEqual(inspection.request_count, 2)
+                    names = {item.name for item in inspection.request.tools}
+                    self.assertTrue(
+                        {"read_file", "read", "ls", "glob", "question"} <= names
+                    )
+                    self.assertTrue(
+                        {"bash", "edit", "write", "patch"}.isdisjoint(names)
+                    )
+                    self.assertTrue({"diff", "session_search"}.isdisjoint(names))
+                    self.assertNotIn(
+                        "fixture-token", msgspec.json.encode(inspection).decode()
+                    )
                 async with open_workspace(
                     root, model_config=config, state_file=checkpoint
                 ) as restored:
@@ -238,12 +294,46 @@ class CopilotTest(IsolatedAsyncioTestCase):
                         self.fail("Checkpoint was reopened on another GitHub host")
 
         initial, continuation = requests
+        instructions = "".join(section.text for section in inspection.prompt.sections)
+        if route == "/v1/messages":
+            self.assertEqual(inspection.request.format, "anthropic_messages")
+            self.assertEqual(continuation["system"], instructions)
+        elif route == "/responses":
+            self.assertEqual(inspection.request.format, "responses")
+            self.assertEqual(continuation["instructions"], instructions)
+        else:
+            self.assertEqual(inspection.request.format, "chat_completions")
+            self.assertEqual(
+                continuation["messages"][0], {"role": "system", "content": instructions}
+            )
         self.assertEqual(initial["model"], "fixture-model")
         self.assertIs(initial["stream"], True)
-        self.assertEqual(len(initial["tools"]), 1)
         self.assertIn("read_file", json.dumps(initial["tools"]))
+        self.assertIn('"question"', json.dumps(initial["tools"]))
         self.assertIn("call_read", json.dumps(continuation))
         self.assertIn(CONTENT, json.dumps(continuation))
+        if steer:
+            if route == "/v1/messages":
+                self.assertEqual(
+                    continuation["messages"][-1]["content"],
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_read",
+                            "content": CONTENT,
+                            "is_error": False,
+                        },
+                        {"type": "text", "text": steering_text},
+                    ],
+                )
+            else:
+                messages = continuation[
+                    "input" if route == "/responses" else "messages"
+                ]
+                self.assertIn(CONTENT, json.dumps(messages[-2]))
+                self.assertEqual(
+                    messages[-1], {"role": "user", "content": steering_text}
+                )
         self.assertTrue(
             all(
                 headers["Authorization"] == "Bearer fixture-token"
@@ -251,7 +341,9 @@ class CopilotTest(IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(request_headers[2]["X-Initiator"], "user")
-        self.assertEqual(request_headers[3]["X-Initiator"], "agent")
+        self.assertEqual(
+            request_headers[3]["X-Initiator"], "user" if steer else "agent"
+        )
         self.assertEqual(
             destinations,
             [

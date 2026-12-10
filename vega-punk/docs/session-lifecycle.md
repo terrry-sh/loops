@@ -34,8 +34,7 @@ admission. Repeating the same request returns its original deletion receipt;
 reusing that mutation ID with changed parameters returns `mutation_conflict`.
 Receipts remain bounded and are not evicted when a session is removed. Deletion
 and cancellation share reserved capacity up to 1,024 total mutation keys; normal
-admission stops at 512. Deletion frees a session slot, not the process mutation
-budget. Restart resets that budget and changes the instance ID.
+admission stops at 512. Restart resets that budget and changes the instance ID.
 
 The durable controller commits the remaining session set before acknowledging or
 closing that session's observers. A cancelled HTTP caller joins the transaction;
@@ -47,8 +46,8 @@ agent work as part of reconciliation.
 
 After a successful removal, all subscriptions for that session close. Other
 sessions and observers continue. A new attach to the removed session returns
-`not_found`; refresh the session list. The checkpoint format remains version 1:
-deletion changes the retained session set, not the saved record schema.
+`not_found`; refresh the session list. The same SQLite transaction removes the
+session's recent state and all of its archived runs.
 
 ## Web reconciliation
 

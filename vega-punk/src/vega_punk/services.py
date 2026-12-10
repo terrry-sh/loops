@@ -1,14 +1,16 @@
 """Eppect service boundaries and internal, awaited lifecycle events."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Never, Protocol, runtime_checkable
 
 from eppect import Effect, Exit, Layer, ServiceKey
 
 from vega_punk.domain import (
     AssistantMessage,
+    ContextBudget,
     ModelError,
+    ModelFormat,
     ModelReply,
     ModelRequest,
     RunError,
@@ -29,6 +31,13 @@ class RunStarted:
 class ModelStarted:
     run_id: str
     request_index: int
+    request: ModelRequest | None = field(default=None, repr=False)
+    format: ModelFormat | None = None
+    previous_message_count: int = 0
+    history_count: int = 0
+    steering_ids: frozenset[str] = frozenset()
+    replace_messages: bool = False
+    context: ContextBudget | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +96,12 @@ class Model(Protocol):
     ) -> Effect[ModelReply, ModelError, Never]: ...
 
 
+@runtime_checkable
+class DescribedModel(Model, Protocol):
+    @property
+    def request_format(self) -> ModelFormat: ...
+
+
 type TextSink = Callable[[str], Effect[None, Never, Never]]
 
 
@@ -102,6 +117,13 @@ class Tools(Protocol):
     def definitions(self) -> tuple[ToolDefinition, ...]: ...
 
     def execute(self, call: ToolCall) -> Effect[ToolResult, Never, Never]: ...
+
+
+@runtime_checkable
+class RunTools(Tools, Protocol):
+    def execute_in_run(
+        self, call: ToolCall, run_id: str
+    ) -> Effect[ToolResult, Never, Never]: ...
 
 
 class Events(Protocol):
