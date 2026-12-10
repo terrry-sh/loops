@@ -2,7 +2,7 @@ import {record, text} from "./protocol.ts";
 
 export interface FileReceipt { path: string; created: boolean; afterHash: string; diff: string; truncated: boolean }
 export function fileReceipt(name: string, output: string | null): FileReceipt | null {
-  if ((name !== "edit_file" && name !== "create_file") || output === null) return null;
+  if (!["edit", "write", "edit_file", "create_file"].includes(name) || output === null) return null;
   try {
     const value = record(JSON.parse(output) as unknown);
     const path = text(value.path), afterHash = text(value.after_sha256), diff = text(value.diff);

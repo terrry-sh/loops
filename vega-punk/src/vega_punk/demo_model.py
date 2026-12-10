@@ -8,6 +8,7 @@ from eppect import sleep
 
 from vega_punk.domain import (
     ModelError,
+    ModelFormat,
     ModelReply,
     ModelRequest,
     ToolCall,
@@ -20,6 +21,10 @@ from vega_punk.effects import Gen, fn
 @dataclass(frozen=True, slots=True)
 class DemoModel:
     delay: float = 0.6
+
+    @property
+    def request_format(self) -> ModelFormat:
+        return "scripted_demo"
 
     @fn
     def generate(self, request: ModelRequest) -> Gen[ModelReply, ModelError]:

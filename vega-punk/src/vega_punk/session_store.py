@@ -1,17 +1,21 @@
-"""Versioned, locked atomic checkpoints for the local text-only controller."""
+"""Versioned SQLite session checkpoints and paged, lossless run archives."""
 
 import asyncio
 import os
+import sqlite3
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 import msgspec
 
 from vega_punk import wire as w
+from vega_punk.conversation_context import MAX_MEMORY_BYTES, transcript_history
 from vega_punk.domain import (
     AssistantMessage,
     Message,
@@ -21,12 +25,34 @@ from vega_punk.domain import (
     UserMessage,
 )
 from vega_punk.file_io import run_owned
+from vega_punk.session_transfer import ForkCopy
 
 MAX_CHECKPOINT_BYTES = 32 * 1024 * 1024
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_RUN_INSPECTION_SCHEMA = """
+    CREATE TABLE run_inspection (
+        session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        PRIMARY KEY (session_id, run_id)
+    ) WITHOUT ROWID
+    """
 
 
 class StoreError(Exception):
     pass
+
+
+@contextmanager
+def _write_transaction(database: sqlite3.Connection) -> Iterator[None]:
+    database.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        database.execute("COMMIT")
+    except BaseException:
+        if database.in_transaction:
+            database.execute("ROLLBACK")
+        raise
 
 
 class Record(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -70,6 +96,7 @@ type SavedMessage = SavedUser | SavedAssistant | SavedResult
 class SavedSession(Record, frozen=True, kw_only=True):
     snapshot: w.Snapshot
     history: tuple[SavedMessage, ...]
+    memory: str = ""
 
 
 class Checkpoint(Record, frozen=True, kw_only=True):
@@ -138,61 +165,7 @@ def load_history(history: tuple[SavedMessage, ...]) -> tuple[Message, ...]:
 
 
 def _expected_history(snapshot: w.Snapshot) -> tuple[Message, ...]:
-    result: list[Message] = []
-    tools = {tool.tool_call_id: tool for tool in snapshot.tools}
-    for run in snapshot.runs:
-        if run.status != "completed":
-            continue
-        messages = [
-            message for message in snapshot.messages if message.run_id == run.run_id
-        ]
-        if not messages or messages[0].role != "user" or len(messages) < 2:
-            raise ValueError("Completed run lacks its transcript")
-        for index, message in enumerate(messages):
-            if message.status != "complete":
-                raise ValueError("Completed run has partial messages")
-            content = "".join(
-                part.text for part in message.parts if isinstance(part, w.TextPart)
-            )
-            if index == 0:
-                if any(not isinstance(part, w.TextPart) for part in message.parts):
-                    raise ValueError("User input contains tool references")
-                result.append(UserMessage(message.message_id, content))
-                continue
-            if message.role != "assistant":
-                raise ValueError("Unexpected user message in a run")
-            calls: list[ToolCall] = []
-            observations: list[ToolResult] = []
-            for part in message.parts:
-                if not isinstance(part, w.ToolPart):
-                    continue
-                tool = tools[part.tool_call_id]
-                if (
-                    tool.output is None
-                    or tool.output.truncated
-                    or tool.status not in ("succeeded", "failed")
-                ):
-                    raise ValueError("Completed run lacks a complete tool observation")
-                calls.append(
-                    ToolCall(
-                        tool.tool_call_id.removeprefix(run.run_id + ":"),
-                        tool.name,
-                        tool.arguments_json,
-                    )
-                )
-                observations.append(
-                    ToolResult(
-                        calls[-1].call_id,
-                        tool.name,
-                        tool.output.text,
-                        tool.status == "failed",
-                    )
-                )
-            if index == len(messages) - 1 and calls:
-                raise ValueError("Completed run ends with pending tools")
-            result.append(AssistantMessage(message.message_id, content, tuple(calls)))
-            result.extend(observations)
-    return tuple(result)
+    return tuple(message for group in transcript_history(snapshot) for message in group)
 
 
 def validate_session(session: SavedSession) -> None:
@@ -200,6 +173,7 @@ def validate_session(session: SavedSession) -> None:
     if (
         snapshot.workspace_id != "workspace"
         or not 0 <= snapshot.seq <= 9007199254740991
+        or not 0 <= snapshot.archived_runs <= 9007199254740991
     ):
         raise ValueError("Invalid snapshot identity/sequence")
     if len(snapshot.runs) > 32 or len(msgspec.json.encode(snapshot)) > 524288:
@@ -207,10 +181,13 @@ def validate_session(session: SavedSession) -> None:
     runs = {run.run_id: run for run in snapshot.runs}
     messages = {message.message_id: message for message in snapshot.messages}
     tools = {tool.tool_call_id: tool for tool in snapshot.tools}
+    steering = {item.message_id: item for item in snapshot.steering}
     if (
         len(runs) != len(snapshot.runs)
         or len(messages) != len(snapshot.messages)
         or len(tools) != len(snapshot.tools)
+        or len(steering) != len(snapshot.steering)
+        or not messages.keys().isdisjoint(steering)
     ):
         raise ValueError("Duplicate retained identity")
     active = [
@@ -218,6 +195,38 @@ def validate_session(session: SavedSession) -> None:
     ]
     if active != ([] if snapshot.active_run_id is None else [snapshot.active_run_id]):
         raise ValueError("Active run identity is inconsistent")
+    queue = snapshot.follow_ups
+    if (
+        len(queue) > w.MAX_FOLLOW_UPS
+        or len({item.follow_up_id for item in queue}) != len(queue)
+        or (snapshot.follow_ups_paused and not queue)
+        or any(
+            not item.text.strip() or len(item.text.encode("utf-8")) > 8000
+            for item in queue
+        )
+    ):
+        raise ValueError("Invalid follow-up queue")
+    question = snapshot.question
+    if question is not None:
+        tool = tools.get(question.tool_call_id)
+        if (
+            question.run_id != snapshot.active_run_id
+            or runs[question.run_id].status != "running"
+            or tool is None
+            or tool.run_id != question.run_id
+            or tool.name != "question"
+            or tool.status != "running"
+            or tool.output is not None
+        ):
+            raise ValueError("Pending question must reference a running question tool")
+    for item in snapshot.steering:
+        if (
+            item.run_id not in runs
+            or (item.status == "pending") != (item.run_id == snapshot.active_run_id)
+            or not item.text.strip()
+            or len(item.text.encode("utf-8")) > 8000
+        ):
+            raise ValueError("Invalid steering input")
     for message in snapshot.messages:
         if message.run_id not in runs:
             raise ValueError("Message references a missing run")
@@ -243,6 +252,10 @@ def validate_session(session: SavedSession) -> None:
             raise ValueError("Orphan tool")
     if load_history(session.history) != _expected_history(snapshot):
         raise ValueError("Saved history disagrees with completed runs")
+    if len(session.memory.encode("utf-8")) > MAX_MEMORY_BYTES or (
+        session.memory and not snapshot.archived_runs
+    ):
+        raise ValueError("Invalid retained conversation excerpts")
 
 
 def recover_session(session: SavedSession) -> SavedSession:
@@ -284,11 +297,15 @@ def recover_session(session: SavedSession) -> SavedSession:
             old,
             seq=old.seq + 1,
             active_run_id=None,
+            question=None,
             runs=runs,
             messages=messages,
             tools=tools,
+            steering=w.settle_steering(old, identity),
+            follow_ups_paused=bool(old.follow_ups),
         ),
         history=session.history,
+        memory=session.memory,
     )
     validate_session(recovered)
     return recovered
@@ -300,6 +317,7 @@ class SessionStore:
     identity: StoreIdentity
     sessions: tuple[SavedSession, ...] = ()
     _lock_fd: int | None = None
+    _connection: sqlite3.Connection | None = None
     _entered: bool = False
     _operations: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
@@ -325,6 +343,9 @@ class SessionStore:
 
     async def close(self) -> None:
         def close() -> None:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
                 self._lock_fd = None
@@ -350,27 +371,52 @@ class SessionStore:
             if not stat.S_ISREG(os.fstat(self._lock_fd).st_mode):
                 raise StoreError("Checkpoint lock must be a regular file")
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                descriptor = os.open(
-                    self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                )
-            except FileNotFoundError:
-                self.sessions = ()
-                return
-            with os.fdopen(descriptor, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise StoreError("Checkpoint must be a regular file")
-                data = stream.read(MAX_CHECKPOINT_BYTES + 1)
-            if len(data) > MAX_CHECKPOINT_BYTES:
-                raise StoreError("Checkpoint exceeds 32 MiB")
-            w.validate_json(data)
-            checkpoint = msgspec.json.decode(data, type=Checkpoint)
-            if checkpoint.identity != self.identity:
-                raise StoreError(
-                    "Checkpoint belongs to a different workspace, provider, model, or GitHub host"
-                )
-            self._validate(checkpoint.sessions)
-            self.sessions = checkpoint.sessions
+            legacy = self._read_legacy()
+            if legacy is not None:
+                self._initialize(legacy)
+            self._connection = database = self._connect(self.path)
+            version = cast(
+                tuple[int], database.execute("PRAGMA user_version").fetchone()
+            )[0]
+            if version not in (1, 2):
+                raise StoreError("Unsupported session database version")
+            identity_row = cast(
+                tuple[bytes] | None,
+                database.execute("SELECT payload FROM identity").fetchone(),
+            )
+            if identity_row is None:
+                raise StoreError("Session database has no workspace identity")
+            self._check_identity(
+                msgspec.json.decode(identity_row[0], type=StoreIdentity)
+            )
+            rows = cast(
+                list[tuple[str, bytes]],
+                database.execute(
+                    "SELECT id, payload FROM session ORDER BY rowid"
+                ).fetchall(),
+            )
+            sessions: list[SavedSession] = []
+            for session_id, payload in rows:
+                record = msgspec.json.decode(payload, type=SavedSession)
+                last = cast(
+                    tuple[int],
+                    database.execute(
+                        "SELECT COALESCE(MAX(ordinal), 0) FROM archived_run WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone(),
+                )[0]
+                if (
+                    record.snapshot.session_id != session_id
+                    or record.snapshot.archived_runs != last
+                ):
+                    raise StoreError("Saved session disagrees with its archived runs")
+                sessions.append(record)
+            self.sessions = tuple(sessions)
+            self._validate(self.sessions)
+            if version == 1:
+                with _write_transaction(database):
+                    database.execute(_RUN_INSPECTION_SCHEMA)
+                    database.execute("PRAGMA user_version = 2")
         except BlockingIOError as error:
             raise StoreError(
                 "Checkpoint is already locked by another server"
@@ -381,44 +427,183 @@ class SessionStore:
             UnicodeError,
             RecursionError,
             msgspec.DecodeError,
+            sqlite3.Error,
         ) as error:
             raise StoreError("Cannot read a valid session checkpoint") from error
 
+    def _check_identity(self, stored: StoreIdentity) -> None:
+        if (stored.workspace_root, stored.provider, stored.github_host) != (
+            self.identity.workspace_root,
+            self.identity.provider,
+            self.identity.github_host,
+        ):
+            raise StoreError(
+                "Checkpoint belongs to a different workspace, provider, or GitHub host"
+            )
+
+    def _read_legacy(self) -> tuple[SavedSession, ...] | None:
+        """Return legacy records, an empty tuple for a new file, or None for SQLite."""
+        try:
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return ()
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise StoreError("Checkpoint must be a regular file")
+            if stream.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER:
+                return None
+            stream.seek(0)
+            data = stream.read(MAX_CHECKPOINT_BYTES + 1)
+        if len(data) > MAX_CHECKPOINT_BYTES:
+            raise StoreError("Legacy checkpoint exceeds 32 MiB")
+        w.validate_json(data)
+        checkpoint = msgspec.json.decode(data, type=Checkpoint)
+        self._check_identity(checkpoint.identity)
+        self._validate(checkpoint.sessions)
+        if any(record.snapshot.archived_runs for record in checkpoint.sessions):
+            raise StoreError("Legacy checkpoint cannot reference archived runs")
+        return checkpoint.sessions
+
     @staticmethod
-    def _validate(sessions: tuple[SavedSession, ...]) -> None:
-        if len(sessions) > 16 or len(
-            {session.snapshot.session_id for session in sessions}
-        ) != len(sessions):
-            raise ValueError("Invalid retained session identities/count")
-        for session in sessions:
-            validate_session(session)
+    def _connect(path: Path) -> sqlite3.Connection:
+        # _operations serializes access across joined filesystem workers.
+        database = sqlite3.connect(path, check_same_thread=False, autocommit=True)
+        try:
+            database.execute("PRAGMA foreign_keys = ON")
+            database.execute("PRAGMA synchronous = FULL")
+        except BaseException:
+            database.close()
+            raise
+        return database
 
-    async def save(self, sessions: tuple[SavedSession, ...]) -> None:
-        async with self._operations:
-            await run_owned(lambda _: self._save(sessions))
-
-    def _save(self, sessions: tuple[SavedSession, ...]) -> None:
-        if self._lock_fd is None:
-            raise StoreError("Checkpoint store is not open")
+    def _initialize(self, legacy: tuple[SavedSession, ...]) -> None:
         temporary = self.path.with_name(
             "." + self.path.name + "." + uuid4().hex + ".tmp"
         )
-        created = False
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(descriptor)
         try:
-            self._validate(sessions)
-            data = msgspec.json.encode(
-                Checkpoint(identity=self.identity, sessions=sessions)
+            database = self._connect(temporary)
+            try:
+                database.executescript("""
+                    PRAGMA user_version = 2;
+                    CREATE TABLE identity (payload BLOB NOT NULL);
+                    CREATE TABLE session (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
+                    CREATE TABLE archived_run (
+                        session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                        ordinal INTEGER NOT NULL,
+                        payload BLOB NOT NULL,
+                        PRIMARY KEY (session_id, ordinal)
+                    ) WITHOUT ROWID;
+                    """)
+                with _write_transaction(database):
+                    database.execute(_RUN_INSPECTION_SCHEMA)
+                    database.execute(
+                        "INSERT INTO identity VALUES (?)",
+                        (msgspec.json.encode(self.identity),),
+                    )
+                    database.executemany(
+                        "INSERT INTO session VALUES (?, ?)",
+                        (
+                            (item.snapshot.session_id, msgspec.json.encode(item))
+                            for item in legacy
+                        ),
+                    )
+            finally:
+                database.close()
+            if self.path.exists():
+                backup = self.path.with_name(
+                    self.path.name + ".v1-" + uuid4().hex + ".json"
+                )
+                os.link(self.path, backup, follow_symlinks=False)
+                self._sync_directory()
+            os.replace(temporary, self.path)
+            self._sync_directory()
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _validate(sessions: tuple[SavedSession, ...]) -> None:
+        if len({session.snapshot.session_id for session in sessions}) != len(sessions):
+            raise ValueError("Duplicate saved session identities")
+        for session in sessions:
+            validate_session(session)
+
+    async def save(
+        self,
+        sessions: tuple[SavedSession, ...],
+        archives: dict[str, list[w.ArchivedRun]] | None = None,
+        traces: dict[tuple[str, str], w.RunTrace] | None = None,
+        forks: dict[str, ForkCopy] | None = None,
+    ) -> None:
+        async with self._operations:
+            await run_owned(
+                lambda _: self._save(
+                    sessions, archives or {}, traces or {}, forks or {}
+                )
             )
-            if len(data) > MAX_CHECKPOINT_BYTES:
-                raise StoreError("Checkpoint exceeds 32 MiB")
-            w.validate_json(data)
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            created = True
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            self._replace(temporary)
+
+    def _save(
+        self,
+        sessions: tuple[SavedSession, ...],
+        archives: dict[str, list[w.ArchivedRun]],
+        traces: dict[tuple[str, str], w.RunTrace],
+        forks: dict[str, ForkCopy],
+    ) -> None:
+        database = self._connection
+        if database is None:
+            raise StoreError("Checkpoint store is not open")
+        try:
+            previous = {item.snapshot.session_id: item for item in self.sessions}
+            current = {item.snapshot.session_id: item for item in sessions}
+            if len(current) != len(sessions):
+                raise ValueError("Duplicate saved session identities")
+            if not archives.keys() <= current.keys():
+                raise ValueError("Archived run references a missing session")
+            with _write_transaction(database):
+                for session_id in previous.keys() - current.keys():
+                    database.execute("DELETE FROM session WHERE id = ?", (session_id,))
+                for session_id, item in current.items():
+                    old = previous.get(session_id)
+                    if item != old:
+                        validate_session(item)
+                        database.execute(
+                            "INSERT INTO session VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+                            (session_id, msgspec.json.encode(item)),
+                        )
+                    ordinal = 0 if old is None else old.snapshot.archived_runs
+                    copy = forks.get(session_id)
+                    if copy is not None:
+                        if old is not None or copy.source_id not in previous:
+                            raise ValueError("Invalid fork source or destination")
+                        self._copy_fork(database, session_id, copy)
+                        ordinal = copy.prefix
+                    for entry in archives.get(session_id, ()):
+                        ordinal += 1
+                        if entry.ordinal != ordinal or entry.run.status in (
+                            "running",
+                            "cancelling",
+                        ):
+                            raise ValueError("Invalid archived run")
+                        database.execute(
+                            "INSERT INTO archived_run VALUES (?, ?, ?)",
+                            (session_id, entry.ordinal, msgspec.json.encode(entry)),
+                        )
+                    if item.snapshot.archived_runs != ordinal:
+                        raise ValueError("Archived runs disagree with checkpoint")
+                for (session_id, run_id), trace in traces.items():
+                    owner = current.get(session_id)
+                    if (
+                        owner is None
+                        or trace.run_id != run_id
+                        or not any(run.run_id == run_id for run in owner.snapshot.runs)
+                    ):
+                        raise ValueError("Run inspection references an unknown run")
+                    database.execute(
+                        "INSERT INTO run_inspection VALUES (?, ?, ?) "
+                        "ON CONFLICT(session_id, run_id) DO UPDATE SET payload = excluded.payload",
+                        (session_id, run_id, msgspec.json.encode(trace)),
+                    )
             self.sessions = sessions
         except (
             OSError,
@@ -426,19 +611,90 @@ class SessionStore:
             UnicodeError,
             RecursionError,
             msgspec.EncodeError,
+            sqlite3.Error,
         ) as error:
             raise StoreError("Cannot persist session checkpoint") from error
-        finally:
-            if created:
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
 
-    def _replace(self, temporary: Path) -> None:
-        os.replace(temporary, self.path)
+    @staticmethod
+    def _copy_fork(
+        database: sqlite3.Connection, session_id: str, copy: ForkCopy
+    ) -> None:
+        copied = database.execute(
+            "INSERT INTO archived_run SELECT ?, ordinal, payload FROM archived_run "
+            "WHERE session_id = ? AND ordinal <= ?",
+            (session_id, copy.source_id, copy.prefix),
+        )
+        if copied.rowcount != copy.prefix:
+            raise ValueError("Fork archive is incomplete")
+        database.execute(
+            "INSERT INTO run_inspection SELECT ?, t.run_id, t.payload FROM archived_run a "
+            "JOIN run_inspection t ON t.session_id = a.session_id "
+            "AND t.run_id = json_extract(CAST(a.payload AS TEXT), '$.run.run_id') "
+            "WHERE a.session_id = ? AND a.ordinal <= ?",
+            (session_id, copy.source_id, copy.prefix),
+        )
+        database.executemany(
+            "INSERT INTO run_inspection SELECT ?, run_id, payload FROM run_inspection "
+            "WHERE session_id = ? AND run_id = ?",
+            ((session_id, copy.source_id, run_id) for run_id in copy.tail_ids),
+        )
+
+    async def archived_run(self, session_id: str, ordinal: int) -> w.ArchivedRun:
+        return (await self.archived_entries(session_id, (ordinal,)))[ordinal]
+
+    async def archived_entries(
+        self, session_id: str, ordinals: tuple[int, ...]
+    ) -> dict[int, w.ArchivedRun]:
+        def read() -> dict[int, w.ArchivedRun]:
+            if self._connection is None:
+                raise StoreError("Checkpoint store is not open")
+            try:
+                entries: dict[int, w.ArchivedRun] = {}
+                for ordinal in ordinals:
+                    row = cast(
+                        tuple[bytes] | None,
+                        self._connection.execute(
+                            "SELECT payload FROM archived_run WHERE session_id = ? AND ordinal = ?",
+                            (session_id, ordinal),
+                        ).fetchone(),
+                    )
+                    if row is None:
+                        raise StoreError("Archived run is missing")
+                    entries[ordinal] = msgspec.json.decode(row[0], type=w.ArchivedRun)
+                return entries
+            except (sqlite3.Error, msgspec.DecodeError) as error:
+                raise StoreError("Cannot read archived run") from error
+
+        async with self._operations:
+            return await run_owned(lambda _: read())
+
+    def _sync_directory(self) -> None:
         descriptor = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+    async def run_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
+        def read() -> w.RunTrace | None:
+            if self._connection is None:
+                raise StoreError("Checkpoint store is not open")
+            try:
+                row = cast(
+                    tuple[bytes] | None,
+                    self._connection.execute(
+                        "SELECT payload FROM run_inspection WHERE session_id = ? AND run_id = ?",
+                        (session_id, run_id),
+                    ).fetchone(),
+                )
+                if row is None:
+                    return None
+                trace = msgspec.json.decode(row[0], type=w.RunTrace)
+                if trace.run_id != run_id:
+                    raise StoreError("Run inspection identity does not match its row")
+                return trace
+            except (sqlite3.Error, msgspec.DecodeError) as error:
+                raise StoreError("Cannot read run inspection") from error
+
+        async with self._operations:
+            return await run_owned(lambda _: read())

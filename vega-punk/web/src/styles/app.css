@@ -381,7 +381,7 @@
                                                                                                                                                 font-size:10px}
                                                                                                                                                 #send:hover:enabled{
                                                                                                                                                   background:#51683d}
-                                                                                                                                                  #send>span{
+                                                                                                                                                  #send>span:last-child{
                                                                                                                                                     font-size:15px;
                                                                                                                                                     line-height:10px}
                                                                                                                                                     .cancel-button{
@@ -796,5 +796,95 @@
 #delete-target { font-weight: 600; }
 .dialog-actions { display: flex; gap: 10px; margin-top: 24px; }
 .dialog-actions button { justify-content: center; }
+#history-dialog { width: min(720px, calc(100vw - 24px)); }
+#history-messages { max-height: 55vh; overflow: auto; }
+#history-dialog button:disabled { opacity: 0.5; }
+.inspect-request { margin-left: auto; color: inherit; border: 0; background: transparent; text-decoration: underline; }
+#request-dialog { width: min(760px, calc(100vw - 24px)); }
+#request-body { max-height: 57vh; overflow: auto; }
+#request-body details { margin: 8px 0; padding-left: 8px; border-left: 1px solid var(--line); }
+#request-body summary { cursor: pointer; }
+#request-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#request-dialog button:disabled { opacity: 0.5; }
+#request-dialog .dialog-actions { flex-wrap: wrap; }
+#session-search {
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line, #dcd3c4);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
+@media (max-width: 700px) {
+  #session-search { display: none; }
+}
 #keep-session { background: var(--panel); color: inherit; border: 1px solid var(--line); }
 #confirm-delete { background: #a43d35; color: #fff; }
+
+#question-form {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  max-height: 45vh;
+  margin-bottom: 8px;
+  padding: 12px;
+  overflow: auto;
+}
+#question-text {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+#question-options, .question-reply {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#question-options:not(:empty) { margin-bottom: 8px; }
+#question-form button {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 10px;
+  background: transparent;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+#question-form button[type="submit"] { font-weight: 600; }
+#question-answer {
+  flex: 1 1 180px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px;
+  color: inherit;
+  background: transparent;
+  resize: vertical;
+}
+
+#follow-ups {
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+}
+.follow-up-header, #follow-up-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#follow-up-list { margin: 4px 0 0; padding: 0; }
+#follow-up-list li { min-width: 0; margin: 4px 0; }
+#follow-up-list li span { overflow-wrap: anywhere; }
+#follow-ups button {
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+.run-actions { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
+.run-actions .inspect-request { margin-left: 0; }

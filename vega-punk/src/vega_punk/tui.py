@@ -1,6 +1,7 @@
 """Terminal frontend for a single in-process Vega-punk workspace."""
 
 import asyncio
+from contextlib import aclosing
 from itertools import chain
 from pathlib import Path
 from uuid import uuid4
@@ -21,6 +22,15 @@ from vega_punk.controller import (
     ResourceLimit,
 )
 from vega_punk.runtime import ModelConfig, open_workspace
+from vega_punk.session_transfer import write_export
+from vega_punk.tui_inspection import RequestInspectorScreen
+from vega_punk.tui_session_actions import (
+    ExportPathScreen,
+    FollowUpAction,
+    FollowUpsScreen,
+    SavedRunAction,
+    SessionActionsScreen,
+)
 from vega_punk.workspace import WorkspacePolicy
 
 # Keep layout whitespace while stripping terminal controls from content.
@@ -35,15 +45,19 @@ def _single_line(text: str) -> str:
     return " ".join(text.translate(_TERMINAL_CONTROLS).split())
 
 
-def transcript(snapshot: w.Snapshot | None) -> Text:
+def transcript(snapshot: w.Snapshot | w.ArchivedRun | None) -> Text:
     if snapshot is None or not snapshot.messages:
         return Text("Your conversation will appear here.", style="dim")
     body = Text()
     messages: dict[str, list[w.MessageView]] = {}
     for message in snapshot.messages:
         messages.setdefault(message.run_id, []).append(message)
+    steering: dict[str, list[w.SteeringView]] = {}
+    for item in snapshot.steering:
+        steering.setdefault(item.run_id, []).append(item)
     tools = {tool.tool_call_id: tool for tool in snapshot.tools}
-    for run in snapshot.runs:
+    runs = snapshot.runs if isinstance(snapshot, w.Snapshot) else (snapshot.run,)
+    for run in runs:
         for message in messages.get(run.run_id, ()):
             role = "You" if message.role == "user" else "Vega-punk"
             suffix = "" if message.status == "complete" else f" · {message.status}"
@@ -63,6 +77,14 @@ def transcript(snapshot: w.Snapshot | None) -> Text:
                             style="dim",
                         )
             body.append("\n")
+        for item in steering.get(run.run_id, ()):
+            status = (
+                "waiting for next model request"
+                if item.status == "pending"
+                else "not delivered"
+            )
+            body.append(f"Steering · {status}\n", style="bold cyan")
+            body.append(item.text.translate(_TERMINAL_CONTROLS) + "\n\n")
         if run.error is not None:
             body.append(
                 run.error.message.translate(_TERMINAL_CONTROLS) + "\n\n",
@@ -95,6 +117,90 @@ class ConfirmDelete(ModalScreen[bool]):
         self.dismiss(event.button.id == "confirm")
 
 
+class SessionHistoryScreen(ModalScreen[SavedRunAction]):
+    BINDINGS = [Binding("escape", "dismiss", "Close history")]
+
+    def __init__(self, controller: Controller, snapshot: w.Snapshot) -> None:
+        super().__init__()
+        self.controller = controller
+        self.session_id = snapshot.session_id
+        self.last = snapshot.archived_runs
+        self.ordinal = self.last
+        self.run_id: str | None = None
+        self.heading = Static("Loading archived conversation…", markup=False)
+        self.body = Static()
+        self.older = Button("Older", id="history-older", disabled=True)
+        self.newer = Button("Newer", id="history-newer", disabled=True)
+        self.inspect = Button("Inspect request", id="inspect-archived", disabled=True)
+        self.fork = Button("Fork", id="fork-archived", disabled=True)
+        self.export = Button("Export", id="export-archived", disabled=True)
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield self.heading
+            with VerticalScroll(id="history-transcript"):
+                yield self.body
+            with Horizontal():
+                yield self.older
+                yield self.newer
+                yield self.inspect
+                yield self.fork
+                yield self.export
+                yield Button("Close", id="close-history")
+
+    async def on_mount(self) -> None:
+        await self._show_run(self.ordinal)
+
+    async def _show_run(self, ordinal: int) -> None:
+        try:
+            page = await self.controller.history_page(
+                w.SessionHistory(session_id=self.session_id, before=ordinal + 1)
+            )
+        except w.ProtocolError as error:
+            self.heading.update(_single_line(error.message))
+            return
+        entry = page.entry
+        if entry is None:
+            self.heading.update("No archived runs")
+            return
+        self.ordinal = entry.ordinal
+        self.run_id = entry.run.run_id
+        self.heading.update(
+            f"Archived run {self.ordinal} of {self.last} · {entry.run.status}"
+        )
+        self.body.update(transcript(entry))
+        self.query_one("#history-transcript", VerticalScroll).scroll_home(animate=False)
+        self.older.disabled = page.next_before is None
+        self.newer.disabled = self.ordinal >= self.last
+        self.inspect.disabled = False
+        self.fork.disabled = self.export.disabled = False
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button is self.older:
+            await self._show_run(self.ordinal - 1)
+        elif event.button is self.newer:
+            await self._show_run(self.ordinal + 1)
+        elif event.button is self.inspect and self.run_id is not None:
+            await self.app.push_screen(
+                RequestInspectorScreen(
+                    self.controller,
+                    self.session_id,
+                    ((f"Archived run {self.ordinal}", self.run_id),),
+                )
+            )
+        elif event.button in (self.fork, self.export) and self.run_id is not None:
+            self.dismiss(
+                SavedRunAction(
+                    "fork" if event.button is self.fork else "export",
+                    self.session_id,
+                    self.ordinal,
+                )
+            )
+        elif event.button.id == "close-history":
+            self.dismiss()
+
+
 class Prompt(TextArea):
     def on_paste(self, event: events.Paste) -> None:
         event.text = (
@@ -108,6 +214,7 @@ class TerminalApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
         Binding("ctrl+s", "send", "Send"),
+        Binding("alt+enter", "queue_follow_up", "Queue next"),
         Binding("ctrl+n", "new_session", "New session"),
         Binding("escape", "cancel_run", "Cancel run"),
         Binding("ctrl+q", "quit", "Quit"),
@@ -117,11 +224,29 @@ class TerminalApp(App[None]):
     #workspace { height: 1; text-style: bold; color: $accent; }
     Horizontal { height: auto; }
     #sessions { width: 1fr; }
+    #session-toolbar Button, SessionHistoryScreen Button { min-width: 8; padding: 0 1; }
     #transcript { height: 1fr; padding: 1; border: round $primary; }
     #transcript:focus { border: round $accent; }
     #status { height: auto; min-height: 1; color: $text-muted; }
     #prompt { height: 5; width: 1fr; }
-    #send { height: 5; }
+    #send, #queue-follow-up { height: 5; }
+    #queue-status { width: 1fr; height: 1; color: $text-muted; }
+    #follow-up-bar { height: auto; }
+    #question-panel { height: auto; max-height: 12; border: round $accent; padding: 0 1; }
+    #question-text { height: auto; max-height: 4; overflow-y: auto; }
+    #question-options { width: 1fr; }
+    #question-answer { height: 3; width: 1fr; }
+    #answer-question { height: 3; }
+    SessionHistoryScreen { align: center middle; }
+    SessionHistoryScreen > Vertical {
+        width: 90%;
+        max-width: 120;
+        height: 85%;
+        padding: 1 2;
+        border: round $primary;
+        background: $panel;
+    }
+    #history-transcript { height: 1fr; padding: 1 0; }
     ConfirmDelete { align: center middle; }
     ConfirmDelete > Vertical {
         width: 56;
@@ -143,11 +268,36 @@ class TerminalApp(App[None]):
         self._sessions = Select[str]([], prompt="Select a session", id="sessions")
         self._new = Button("New", id="new")
         self._delete = Button("Delete", id="delete")
+        self._history = Button("History", id="history", disabled=True)
+        self._inspect = Button("Inspect", id="inspect", disabled=True)
+        self._session_actions = Button("Runs", id="saved-runs", disabled=True)
         self._body = Static(transcript(None))
         self._transcript = VerticalScroll(self._body, id="transcript")
         self._status = Static(id="status", markup=False)
         self._prompt = Prompt(placeholder="Write a prompt", id="prompt")
         self._send = Button("Send", id="send", variant="primary")
+        self._queue = Button("Queue next", id="queue-follow-up")
+        self._queue.display = False
+        self._queue_status = Static(id="queue-status", markup=False)
+        self._follow_ups = Button("Follow-ups", id="follow-ups")
+        self._follow_up_bar = Horizontal(
+            self._queue_status, self._follow_ups, id="follow-up-bar"
+        )
+        self._follow_up_bar.display = False
+        self._question_id: str | None = None
+        self._question_text = Static(id="question-text", markup=False)
+        self._question_options = Select[str](
+            [], prompt="Suggested answers", id="question-options"
+        )
+        self._answer = Prompt(placeholder="Type your answer", id="question-answer")
+        self._answer_button = Button("Answer", id="answer-question", variant="primary")
+        self._question_panel = Vertical(
+            self._question_text,
+            self._question_options,
+            Horizontal(self._answer, self._answer_button),
+            id="question-panel",
+        )
+        self._question_panel.display = False
 
     def compose(self) -> ComposeResult:
         backend = self.controller
@@ -163,15 +313,21 @@ class TerminalApp(App[None]):
             ),
             id="workspace",
         )
-        with Horizontal():
+        with Horizontal(id="session-toolbar"):
             yield self._sessions
             yield self._new
+            yield self._history
+            yield self._inspect
+            yield self._session_actions
             yield self._delete
         yield self._transcript
+        yield self._follow_up_bar
         yield self._status
+        yield self._question_panel
         with Horizontal():
             yield self._prompt
             yield self._send
+            yield self._queue
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -217,16 +373,61 @@ class TerminalApp(App[None]):
 
         storage_failed = self.controller.storage_status == "failed"
         active = snapshot is not None and snapshot.active_run_id is not None
+        question = snapshot.question if snapshot is not None else None
+        question_id = question.question_id if question is not None else None
+        if question_id != self._question_id:
+            self._question_id = question_id
+            self._question_panel.display = question is not None
+            self._prompt.display = self._send.display = question is None
+            self._answer.clear()
+            if question is not None:
+                self._question_text.update(
+                    Text(question.question.translate(_TERMINAL_CONTROLS))
+                )
+                self._question_options.set_options(
+                    (Text(_single_line(option)), option) for option in question.options
+                )
+                self._question_options.display = bool(question.options)
+                if not self.screen.is_modal:
+                    self._answer.focus()
+            elif not self.screen.is_modal:
+                self._prompt.focus()
+        self._answer_button.disabled = storage_failed
         self._new.disabled = storage_failed
-        self._send.disabled = self._delete.disabled = (
-            storage_failed or snapshot is None or active
+        self._delete.disabled = storage_failed or snapshot is None or active
+        self._history.disabled = snapshot is None or not snapshot.archived_runs
+        self._inspect.disabled = snapshot is None or not snapshot.runs
+        self._session_actions.disabled = (
+            storage_failed or snapshot is None or (len(snapshot.runs) <= int(active))
         )
+        self._queue.display = bool(active and question is None)
+        self._queue.disabled = (
+            storage_failed
+            or snapshot is None
+            or (active and snapshot.runs[-1].status != "running")
+        )
+        self._follow_up_bar.display = bool(snapshot and snapshot.follow_ups)
+        if snapshot is not None and snapshot.follow_ups:
+            count = len(snapshot.follow_ups)
+            status = f"{count} follow-up{'s' if count != 1 else ''} "
+            self._queue_status.update(
+                status + ("paused" if snapshot.follow_ups_paused else "queued")
+            )
+        self._follow_ups.disabled = storage_failed
+        self._send.disabled = (
+            storage_failed
+            or snapshot is None
+            or (active and snapshot.runs[-1].status == "cancelling")
+        )
+        self._send.label = "Steer" if active else "Send"
         if storage_failed:
             status = "Session storage failed. Restart Vega-punk to continue."
         elif self._notice:
             status = self._notice
         elif snapshot is None:
             status = "Create a session to begin."
+        elif question is not None:
+            status = "Waiting for your answer"
         elif snapshot.runs:
             status = snapshot.runs[-1].status.capitalize()
         else:
@@ -259,22 +460,135 @@ class TerminalApp(App[None]):
 
     async def action_send(self) -> None:
         snapshot = self._snapshot
+        if snapshot is not None and snapshot.question is not None:
+            await self._answer_pending(snapshot, snapshot.question)
+            return
         prompt = self._prompt.text
         if self._send.disabled or snapshot is None or not prompt.strip():
             return
-        result = await self._apply(
-            w.Start(
+        if snapshot.active_run_id is None:
+            params: w.Start | w.Steer = w.Start(
                 server_instance_id=self.controller.instance_id,
                 mutation_id=uuid4().hex,
                 session_id=snapshot.session_id,
                 expected_seq=snapshot.seq,
                 input=(w.TextInput(text=prompt),),
             )
-        )
-        if isinstance(result, w.Accepted) and self._prompt.text == prompt:
+        else:
+            params = w.Steer(
+                server_instance_id=self.controller.instance_id,
+                mutation_id=uuid4().hex,
+                session_id=snapshot.session_id,
+                run_id=snapshot.active_run_id,
+                input=(w.TextInput(text=prompt),),
+            )
+        result = await self._apply(params)
+        if isinstance(result, (w.Accepted, w.Steered)) and self._prompt.text == prompt:
             self._prompt.clear()
         self._show(await self.controller.snapshots())
         self._prompt.focus()
+
+    async def _answer_pending(
+        self, snapshot: w.Snapshot, question: w.QuestionView
+    ) -> None:
+        answer = self._answer.text
+        if not answer.strip() or self._answer_button.disabled:
+            return
+        await self._apply(
+            w.AnswerQuestion(
+                server_instance_id=self.controller.instance_id,
+                mutation_id=uuid4().hex,
+                session_id=snapshot.session_id,
+                run_id=question.run_id,
+                question_id=question.question_id,
+                answer=answer,
+            )
+        )
+        self._show(await self.controller.snapshots())
+
+    async def action_queue_follow_up(self) -> None:
+        snapshot = self._snapshot
+        prompt = self._prompt.text
+        if (
+            self._queue.disabled
+            or snapshot is None
+            or snapshot.active_run_id is None
+            or snapshot.question is not None
+            or not prompt.strip()
+        ):
+            return
+        result = await self._apply(
+            w.UpdateFollowUps(
+                server_instance_id=self.controller.instance_id,
+                mutation_id=uuid4().hex,
+                session_id=snapshot.session_id,
+                run_id=snapshot.active_run_id,
+                action="add",
+                input=(w.TextInput(text=prompt),),
+            )
+        )
+        if isinstance(result, w.FollowUpsUpdated) and self._prompt.text == prompt:
+            self._prompt.clear()
+        self._show(await self.controller.snapshots())
+        self._prompt.focus()
+
+    async def _edit_follow_ups(self, snapshot: w.Snapshot) -> None:
+        async def apply(action: FollowUpAction | None) -> None:
+            if action is not None:
+                await self._apply(
+                    w.UpdateFollowUps(
+                        server_instance_id=self.controller.instance_id,
+                        mutation_id=uuid4().hex,
+                        session_id=snapshot.session_id,
+                        action=action.action,
+                        follow_up_id=action.follow_up_id,
+                    )
+                )
+                self._show(await self.controller.snapshots())
+
+        await self.push_screen(FollowUpsScreen(snapshot), apply)
+
+    async def _saved_run_action(self, action: SavedRunAction | None) -> None:
+        if action is None:
+            return
+        if action.action == "fork":
+            result = await self._apply(
+                w.ForkSession(
+                    server_instance_id=self.controller.instance_id,
+                    mutation_id=uuid4().hex,
+                    session_id=action.session_id,
+                    through=action.ordinal,
+                )
+            )
+            if isinstance(result, w.Created):
+                self.session_id = result.session_id
+            self._show(await self.controller.snapshots())
+            return
+
+        async def save(filename: str | None) -> None:
+            if not filename:
+                return
+            try:
+                path = Path(filename).expanduser()
+                export = self.controller.export_session(
+                    w.ExportSession(
+                        session_id=action.session_id, through=action.ordinal
+                    )
+                )
+                async with aclosing(export) as records:
+                    await write_export(path, records)
+            except (OSError, ValueError, w.ProtocolError) as error:
+                self._notice = "Cannot export · " + _single_line(str(error))
+            else:
+                self._notice = "Exported " + _single_line(str(path))
+            self._show(await self.controller.snapshots())
+
+        await self.push_screen(
+            ExportPathScreen(
+                f"vega-{action.session_id[:8]}-run-{action.ordinal}.jsonl"
+            ),
+            save,
+        )
 
     async def action_cancel_run(self) -> None:
         snapshot = self._snapshot
@@ -292,6 +606,12 @@ class TerminalApp(App[None]):
 
     async def on_select_changed(self, event: Select.Changed) -> None:
         value: object = event.value
+        if event.select is self._question_options:
+            if isinstance(value, str) and value == self._question_options.value:
+                self._answer.load_text(value)
+                self._answer.move_cursor((0, len(value)))
+                self._answer.focus()
+            return
         if value != self._sessions.value:
             return
         if value is Select.NULL and self.session_id is not None:
@@ -307,6 +627,41 @@ class TerminalApp(App[None]):
                 await self.action_new_session()
             case "send":
                 await self.action_send()
+            case "queue-follow-up":
+                await self.action_queue_follow_up()
+            case "follow-ups":
+                if self._snapshot is not None and self._snapshot.follow_ups:
+                    await self._edit_follow_ups(self._snapshot)
+            case "saved-runs":
+                if self._snapshot is not None and not self._session_actions.disabled:
+                    await self.push_screen(
+                        SessionActionsScreen(self._snapshot), self._saved_run_action
+                    )
+            case "answer-question":
+                snapshot = self._snapshot
+                if snapshot is not None and snapshot.question is not None:
+                    await self._answer_pending(snapshot, snapshot.question)
+            case "history":
+                snapshot = self._snapshot
+                if snapshot is not None and snapshot.archived_runs:
+                    await self.push_screen(
+                        SessionHistoryScreen(self.controller, snapshot),
+                        self._saved_run_action,
+                    )
+            case "inspect":
+                snapshot = self._snapshot
+                if snapshot is not None and snapshot.runs:
+                    runs = tuple(
+                        (f"Run {number} · {run.status}", run.run_id)
+                        for number, run in enumerate(
+                            snapshot.runs, start=snapshot.archived_runs + 1
+                        )
+                    )
+                    await self.push_screen(
+                        RequestInspectorScreen(
+                            self.controller, snapshot.session_id, runs
+                        )
+                    )
             case "delete":
                 snapshot = self._snapshot
                 if snapshot is not None:

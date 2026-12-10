@@ -3,6 +3,7 @@
 import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
+from contextlib import aclosing
 from pathlib import Path
 
 import msgspec
@@ -155,6 +156,48 @@ def create_app(controller: Controller, token: str, static_dir: Path) -> web.Appl
             body=msgspec.json.encode(schema_object), content_type="application/json"
         )
 
+    async def export(request: web.Request) -> web.StreamResponse:
+        if request.headers.get("Vega-Protocol-Version") != "1":
+            raise web.HTTPBadRequest(text="Vega-Protocol-Version: 1 required")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            data = await request.read()
+            w.validate_json(data)
+            params = msgspec.json.decode(data, type=w.ExportSession)
+        except (ValueError, UnicodeError, RecursionError) as error:
+            raise web.HTTPBadRequest(text="Invalid export request") from error
+        async with aclosing(controller.export_session(params)) as chunks:
+            try:
+                async for header in chunks:
+                    break
+                else:
+                    raise w.ProtocolError("not_found", "Session export is unavailable")
+            except w.ProtocolError as error:
+                raise web.HTTPNotFound(text=error.message) from error
+            response = web.StreamResponse(
+                headers={
+                    "Content-Type": "application/x-ndjson; charset=utf-8",
+                    "Content-Disposition": 'attachment; filename="vega-session.jsonl"',
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                }
+            )
+            await response.prepare(request)
+            try:
+                await response.write(header)
+                async for chunk in chunks:
+                    await response.write(chunk)
+            except ConnectionError:
+                return response
+            except w.ProtocolError:
+                # A disappearing source must fail the download instead of publishing a short export.
+                if request.transport is not None:
+                    request.transport.abort()
+                return response
+            await response.write_eof()
+            return response
+
     async def static(request: web.Request) -> web.StreamResponse:
         relative = request.match_info.get("path", "") or "index.html"
         path = (static_root / relative).resolve()
@@ -170,6 +213,7 @@ def create_app(controller: Controller, token: str, static_dir: Path) -> web.Appl
     app.router.add_get("/healthz", health)
     app.router.add_post("/v1/rpc", rpc)
     app.router.add_get("/v1/schema", schema)
+    app.router.add_post("/v1/session/export", export)
     app.router.add_get("/v1/subscriptions/{identity}/events", stream)
     app.router.add_get("/{path:.*}", static)
     return app

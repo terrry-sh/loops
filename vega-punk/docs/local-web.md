@@ -2,8 +2,8 @@
 
 The first controller is an Astro web app hosted by Vega-punk on numeric loopback.
 Astro builds static HTML/CSS/TypeScript; Python serves those assets, JSON-RPC, and
-SSE from the same origin. Node is required to build the web app, not to run the
-built app. There is no TUI, React runtime, separate JavaScript server, or database.
+SSE from the same origin. Node builds the web app. The Python backend serves
+the result and owns the SQLite session database.
 
 ## Run
 
@@ -21,24 +21,24 @@ Choose **New session** if the workspace has none; connecting never creates one
 automatically.
 Tokens are generated per server process, required for all protocol endpoints,
 and kept in browser sessionStorage for refresh within that tab. They are never
-put in URLs. State is process-local by default. Opt in to [durable sessions](session-persistence.md)
-with `--state-file /path/to/vega-punk-sessions.json`; after restart, enter the new token
-to reattach to the saved session. No task is automatically resubmitted.
+put in URLs. [Sessions are saved by default](session-persistence.md). After a
+restart, enter the new token to reattach. A restarted backend recovers the
+transcript and marks any interrupted work for review.
 
 `just serve --root /path/to/workspace --port 7441` changes the configured
 workspace/port. Workspaces come from the host, not browser-supplied directories.
 `--web-dist /path/to/web/dist` overrides the built asset location. The Python
 wheel does not bundle the web build; deployment must supply that directory.
 
-Use --allow-edits to enable edit_file/create_file for the configured workspace.
-The default is read-only. The app displays the backend-owned execution policy and
-readable diff receipts; see [workspace edit semantics](workspace-edits.md).
-Use --allow-commands separately for [host command execution](commands.md);
-the UI then displays host command access. Commands can mutate files regardless
-of dedicated edit-tool registration.
+The CLI enables [Bash and argv command execution](commands.md) by default on
+POSIX and displays host command access in the app. The CLI also enables
+dedicated workspace edits. Use `--no-commands` or `--no-edits` to disable
+the corresponding tools. [Workspace edit semantics](workspace-edits.md)
 
 The UI accepts a prompt and optional instructions, shows messages and expandable
-tool results, lists sessions, and cancels an active run. Refresh reattaches to an
+tool results, searches session titles, and cancels an active run. When the
+agent asks a question, choose a suggested answer or enter your own. Use **History**
+to browse runs that have been archived from the live view. Refresh reattaches to an
 authoritative snapshot and then observes updates. Disconnecting an observer does
 not cancel the backend-owned run.
 
@@ -64,7 +64,11 @@ Live tasks send prompts, history, and tool results to the selected provider.
 The adapter exposes these text-only protocol endpoints:
 
 - POST `/v1/rpc`: initialize, session/create, session/list, session/attach,
-  session/delete, subscription/close, run/start, and run/cancel.
+  session/delete, session/history, session/follow_ups, session/fork,
+  subscription/close, run/start, run/steer, run/answer_question, run/inspect,
+  and run/cancel.
+- POST `/v1/session/export` streams a JSONL download for a `session_id`. An
+  optional `through` selects the last included finished run by one-based ordinal.
 - GET `/v1/subscriptions/{id}/events`: authenticated fetch/SSE with bounded queues.
 - GET `/v1/schema`: JSON Schema for the implemented notification and snapshot types.
 - GET `/healthz`: readiness only.
@@ -78,6 +82,32 @@ It does not automatically retry uncertain mutations. Backend restart never
 automatically resubmits a task.
 
 The advertised `vega.session_delete` extension adds [idle-session deletion](session-lifecycle.md).
+`vega.run_steer` adds `run/steer`. Pass `server_instance_id`, `mutation_id`,
+`session_id`, `run_id`, and `input` (the same text items as `run/start`).
+The response contains `run_id`, `message_id`, and `seq`. A stale run ID or a
+run that is finishing or cancelling returns `run_not_steerable`. The snapshot
+lists pending and undelivered input in `steering`. At the next request boundary,
+pending inputs move to the same run's transcript as user messages in submission
+order, after any tool results. The run keeps its existing request budget.
+
+`vega.follow_ups` adds `session/follow_ups`. Use `action: "add"` with the active
+`run_id`, an `input`, and optional run `extensions`. Use `action: "remove"` or
+`"resume"` with a `follow_up_id`. These mutations also require the server
+instance, mutation, and session IDs. A resume starts the oldest item in an idle
+session. The snapshot includes `follow_ups` and `follow_ups_paused`.
+
+`vega.session_fork` adds `session/fork`. Pass `server_instance_id`,
+`mutation_id`, `session_id`, and `through` to create a new session through a
+finished run. `vega.session_export` advertises the authenticated download
+endpoint. Both features include archived runs.
+
+`vega.question` adds `run/answer_question`. A pending question appears in the
+session snapshot with `question_id`, `run_id`, `tool_call_id`, `question`, and
+`options`. Send `server_instance_id`, `mutation_id`, `session_id`, `run_id`,
+`question_id`, and the text `answer`. The response returns `run_id`,
+`question_id`, and `seq`. The backend records the answer before resuming the
+run. Reattaching to the same backend shows an unanswered question again.
+Cancelling a run or recovering an interrupted run clears its pending question.
 
 Explicit extensions are advertised: `vega.demo` carries the selected file and
 legacy demo instructions (demo mode only); `vega.run` carries ordinary instructions;
@@ -85,23 +115,29 @@ legacy demo instructions (demo mode only); `vega.run` carries ordinary instructi
 with each event. The client replaces its projection from that snapshot. Individual
 event data still carries run/message/tool updates. Complete text messages are
 supported. Anthropic and GitHub Copilot advertise `text_deltas`.
-Approvals are false. durable_sessions is true only with --state-file;
-storage_status is memory, ready, or failed. A failed store makes /healthz return 503
+`durable_sessions` identifies a SQLite-backed session. `storage_status` is
+memory, ready, or failed. A failed store makes /healthz return 503
 and stops new work. Streamed messages retain partial text
 on failure/cancellation; see [streaming semantics](streaming.md). Tool input stays
 null until there is a validated input projection; arguments_json is an additional
 escaped diagnostic field, not a promise of validated input. Run-local tool IDs are
 namespaced by run in the GUI projection.
 
-Session listing returns all retained sessions (at most 16); smaller pages/cursors
-are rejected until pagination is implemented.
+`session/list` returns up to 16 sessions by default and accepts a page size of
+1 through 64. Pass the returned `next_cursor` as `cursor` to continue listing.
+`vega.session_history` advertises `session/history`, which accepts `session_id`
+and an optional exclusive `before` ordinal. It returns one archived run and its
+next cursor. Omit `before` to read the newest archived run.
+`vega.run_inspection` advertises `run/inspect`. Pass `session_id`, `run_id`,
+and an optional one-based `request_index`. Omit the index for the latest
+recorded request. The response contains the run's instruction sections and
+the selected request's model format, input messages, and available tools.
 
 OpenRPC generation, generated client types, attachments, reasoning blocks,
 approvals, and remote deployment remain follow-up work.
 
-Successful run transcripts become the next run's model context. Failed/cancelled
-runs remain visible, but their incomplete tool groups are omitted from future model
-context. Context pruning and provider-specific continuation data are not yet present.
+Complete successful runs supply the next turn's bounded model context. Archived
+runs and interrupted work remain available to the reader through the transcript.
 
 ## Ownership, bounds, and access
 
@@ -114,15 +150,15 @@ for a network observer. Cancellation acknowledgement is separate from terminal
 state, which arrives after owned request/tool cleanup. A pending tool without a
 result becomes unknown on cancellation; it is not automatically replayed.
 
-Bounds are advertised at initialization: 16 sessions, 32 runs per session,
-32 subscriptions, 64 KiB requests, 512 KiB snapshots, and 32 events / 4 MiB per
-subscriber queue. Normal snapshot changes reserve terminal-state headroom.
+Initialization advertises limits for 32 subscriptions, 64 KiB requests,
+512 KiB snapshots, and 32 events or 4 MiB per subscriber queue.
+Up to 12 recent runs stay in the live snapshot. Older runs move to the archive.
+Normal snapshot changes reserve terminal-state headroom.
 Overflow closes only that subscription; reattach for fresh state. Unattached
 subscriptions expire after 30 seconds. Normal mutation admission is capped at 512
 retained keys; cancellation and session deletion share reserved cleanup capacity. A GUI read is capped at 16 KiB.
-Restart to reset the process mutation budget. Session/run limits remain across durable
-restarts. Delete an idle session to free its slot and all retained runs; archival
-and context pruning are not implemented. Use another state file for a fresh store.
+Restarting resets the process mutation budget. Deleting an idle session removes
+both its live transcript and its archived runs.
 
 The listener binds 127.0.0.1, rejects other Host names and cross-origin requests,
 and requires a bearer token for RPC, schema, and event streams. Text renders

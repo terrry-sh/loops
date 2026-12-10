@@ -6,7 +6,7 @@ from typing import Annotated, Literal, cast
 
 import msgspec
 
-from vega_punk.domain import Provider
+from vega_punk.domain import ModelFormat, Provider
 
 type Id = Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 type Seq = Annotated[int, msgspec.Meta(ge=0, le=9007199254740991)]
@@ -61,13 +61,36 @@ class Delete(Record, frozen=True, kw_only=True):
     expected_seq: Seq
 
 
+class ForkSession(Record, frozen=True, kw_only=True):
+    server_instance_id: Id
+    mutation_id: Id
+    session_id: Id
+    through: Annotated[int, msgspec.Meta(ge=1, le=9007199254740991)]
+
+
+class ExportSession(Record, frozen=True, kw_only=True):
+    session_id: Id
+    through: Annotated[int, msgspec.Meta(ge=1, le=9007199254740991)] | None = None
+
+
 class Attach(Record, frozen=True, kw_only=True):
     session_id: Id
 
 
 class ListSessions(Record, frozen=True, kw_only=True):
-    limit: Literal[16] = 16
-    cursor: None = None
+    limit: Annotated[int, msgspec.Meta(ge=1, le=64)] = 16
+    cursor: Id | None = None
+
+
+class SessionHistory(Record, frozen=True, kw_only=True):
+    session_id: Id
+    before: Seq | None = None
+
+
+class InspectRun(Record, frozen=True, kw_only=True):
+    session_id: Id
+    run_id: Id
+    request_index: Annotated[int, msgspec.Meta(ge=1, le=9007199254740991)] | None = None
 
 
 class Close(Record, frozen=True, kw_only=True):
@@ -99,6 +122,34 @@ class Start(Record, frozen=True, kw_only=True):
     expected_seq: Seq
     input: tuple[TextInput, ...]
     extensions: Extensions = msgspec.field(default_factory=Extensions)
+
+
+class Steer(Record, frozen=True, kw_only=True):
+    server_instance_id: Id
+    mutation_id: Id
+    session_id: Id
+    run_id: Id
+    input: tuple[TextInput, ...]
+
+
+class UpdateFollowUps(Record, frozen=True, kw_only=True):
+    server_instance_id: Id
+    mutation_id: Id
+    session_id: Id
+    action: Literal["add", "remove", "resume"]
+    run_id: Id | None = None
+    follow_up_id: Id | None = None
+    input: tuple[TextInput, ...] = ()
+    extensions: Extensions = msgspec.field(default_factory=Extensions)
+
+
+class AnswerQuestion(Record, frozen=True, kw_only=True):
+    server_instance_id: Id
+    mutation_id: Id
+    session_id: Id
+    run_id: Id
+    question_id: Id
+    answer: Prompt
 
 
 class Cancel(Record, frozen=True, kw_only=True):
@@ -164,6 +215,36 @@ class ToolView(Record, frozen=True, kw_only=True):
     error: Failure | None = None
 
 
+class SteeringView(Record, frozen=True, kw_only=True):
+    message_id: str
+    run_id: str
+    text: str
+    status: Literal["pending", "undelivered"] = "pending"
+
+
+class QuestionView(Record, frozen=True, kw_only=True):
+    question_id: Id
+    run_id: Id
+    tool_call_id: str
+    question: str
+    options: tuple[str, ...]
+
+
+class FollowUp(Record, frozen=True, kw_only=True):
+    follow_up_id: Id
+    text: Prompt
+    extensions: Extensions
+
+
+MAX_FOLLOW_UPS = 8
+
+
+class ForkOrigin(Record, frozen=True, kw_only=True):
+    session_id: Id
+    run_id: Id
+    ordinal: Seq
+
+
 class Snapshot(Record, frozen=True, kw_only=True):
     session_id: str
     workspace_id: str
@@ -174,6 +255,106 @@ class Snapshot(Record, frozen=True, kw_only=True):
     messages: tuple[MessageView, ...]
     tools: tuple[ToolView, ...]
     approvals: tuple[None, ...] = ()
+    steering: tuple[SteeringView, ...] = ()
+    archived_runs: Seq = 0
+    question: QuestionView | None = None
+    follow_ups: tuple[FollowUp, ...] = ()
+    follow_ups_paused: bool = False
+    forked_from: ForkOrigin | None = None
+
+
+class ArchivedRun(Record, frozen=True, kw_only=True):
+    ordinal: Seq
+    run: RunView
+    messages: tuple[MessageView, ...]
+    tools: tuple[ToolView, ...]
+    steering: tuple[SteeringView, ...]
+
+
+class HistoryPage(Record, frozen=True, kw_only=True):
+    entry: ArchivedRun | None
+    next_before: Seq | None
+
+
+class InstructionSection(Record, frozen=True, kw_only=True):
+    source: Literal["workspace", "task", "demo"]
+    text: str
+
+
+class RecordedPrompt(Record, frozen=True, kw_only=True):
+    provider: Provider
+    model: str
+    sections: tuple[InstructionSection, ...]
+
+
+class InspectedTool(Record, frozen=True, kw_only=True, omit_defaults=True):
+    name: str
+    description: str
+    input_schema_json: str
+    category: Literal["core", "extra"] = "core"
+
+
+class InspectedCall(Record, frozen=True, kw_only=True):
+    call_id: str
+    name: str
+    arguments_json: str
+
+
+class InspectedMessage(Record, frozen=True, kw_only=True, omit_defaults=True):
+    role: Literal["user", "assistant", "tool"]
+    source: Literal[
+        "history", "compacted_history", "task", "steering", "response", "tool_result"
+    ]
+    text: str
+    calls: tuple[InspectedCall, ...] = ()
+    call_id: str | None = None
+    name: str | None = None
+    is_error: bool = False
+
+
+class ContextView(Record, frozen=True, kw_only=True):
+    estimated_input_tokens: int
+    input_budget_tokens: int
+    compacted_messages: int
+    shortened_results: int
+
+
+class RequestDelta(Record, frozen=True, kw_only=True, omit_defaults=True):
+    format: ModelFormat | None
+    messages: tuple[InspectedMessage, ...]
+    tools: tuple[InspectedTool, ...] | None = None
+    keep_messages: int | None = None
+    context: ContextView | None = None
+
+
+class RunTrace(Record, frozen=True, kw_only=True):
+    run_id: Id
+    prompt: RecordedPrompt
+    requests: tuple[RequestDelta, ...] = ()
+
+
+class InspectedRequest(Record, frozen=True, kw_only=True):
+    index: Seq
+    format: ModelFormat | None
+    messages: tuple[InspectedMessage, ...]
+    tools: tuple[InspectedTool, ...]
+    context: ContextView | None = None
+
+
+class RunInspection(Record, frozen=True, kw_only=True):
+    run_id: Id
+    prompt: RecordedPrompt | None = None
+    request_count: Seq = 0
+    request: InspectedRequest | None = None
+
+
+def settle_steering(snapshot: Snapshot, run_id: str) -> tuple[SteeringView, ...]:
+    return tuple(
+        msgspec.structs.replace(item, status="undelivered")
+        if item.run_id == run_id and item.status == "pending"
+        else item
+        for item in snapshot.steering
+    )
 
 
 class SessionSummary(Record, frozen=True, kw_only=True):
@@ -201,8 +382,9 @@ class Limits(Record, frozen=True, kw_only=True):
     sse_record_bytes: int = 1048576
     subscriber_events: int = 32
     subscriber_bytes: int = 4194304
-    sessions: int = 16
-    runs_per_session: int = 32
+    sessions: None = None
+    runs_per_session: None = None
+    recent_runs: int = 12
     subscriptions: int = 32
     mutations: int = 512
     attach_seconds: int = 30
@@ -226,6 +408,9 @@ class Initialized(Record, frozen=True, kw_only=True):
         "vega.snapshot_notifications",
         "vega.session_delete",
         "vega.run",
+        "vega.run_steer",
+        "vega.session_history",
+        "vega.run_inspection",
         "vega.demo",
     )
 
@@ -242,7 +427,7 @@ class Deleted(Record, frozen=True, kw_only=True):
 
 class Listed(Record, frozen=True, kw_only=True):
     sessions: tuple[SessionSummary, ...]
-    next_cursor: None = None
+    next_cursor: Id | None = None
 
 
 class Attached(Record, frozen=True, kw_only=True):
@@ -257,6 +442,23 @@ class Accepted(Record, frozen=True, kw_only=True):
     seq: int
 
 
+class Steered(Record, frozen=True, kw_only=True):
+    run_id: str
+    message_id: str
+    seq: int
+
+
+class FollowUpsUpdated(Record, frozen=True, kw_only=True):
+    seq: int
+    follow_up_id: Id
+
+
+class QuestionAnswered(Record, frozen=True, kw_only=True):
+    run_id: Id
+    question_id: Id
+    seq: int
+
+
 class Cancelled(Record, frozen=True, kw_only=True):
     run_id: str
     disposition: Literal["requested", "already_terminal"]
@@ -268,7 +470,19 @@ class Closed(Record, frozen=True, kw_only=True):
 
 
 type RpcResult = (
-    Initialized | Created | Deleted | Listed | Attached | Accepted | Cancelled | Closed
+    Initialized
+    | Created
+    | Deleted
+    | Listed
+    | HistoryPage
+    | RunInspection
+    | Attached
+    | Accepted
+    | Steered
+    | FollowUpsUpdated
+    | QuestionAnswered
+    | Cancelled
+    | Closed
 )
 
 

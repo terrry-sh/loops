@@ -5,7 +5,12 @@ export type Part = { type: "text"; part_id: string; text: string } | { type: "to
 export type MessageStatus = "streaming" | "complete" | "interrupted" | "failed";
 export interface Message { status: MessageStatus; message_id: string; run_id: string; role: "user" | "assistant"; parts: Part[] }
 export interface Tool { tool_call_id: string; name: string; status: string; arguments_json: string; output: string | null; error: string | null }
-export interface Snapshot { session_id: string; seq: number; title: string; active_run_id: string | null; runs: Run[]; messages: Message[]; tools: Tool[] }
+export interface SteeringInput { run_id: string; text: string; status: "pending" | "undelivered" }
+export interface PendingQuestion { question_id: string; run_id: string; question: string; options: string[] }
+export interface FollowUp { follow_up_id: string; text: string }
+export interface Transcript { messages: Message[]; tools: Tool[]; steering: SteeringInput[] }
+export interface Snapshot extends Transcript { session_id: string; seq: number; title: string; active_run_id: string | null; runs: Run[]; archived_runs: number; question: PendingQuestion | null; follow_ups: FollowUp[]; follow_ups_paused: boolean }
+export interface ArchivedRun extends Transcript { ordinal: number; run: Run }
 export interface Summary { session_id: string; title: string }
 
 export function record(value: unknown): Record<string, unknown> {
@@ -56,11 +61,41 @@ function tool(value: unknown): Tool {
   return {tool_call_id: text(v.tool_call_id), name: text(v.name), status,
     arguments_json: text(v.arguments_json), output: v.output === null ? null : text(record(v.output).text), error: failure(v.error)};
 }
+function steeringInput(value: unknown): SteeringInput {
+  const v = record(value);
+  if (v.status !== "pending" && v.status !== "undelivered") throw new Error("Unsupported steering status");
+  return {run_id: text(v.run_id), text: text(v.text), status: v.status};
+}
+function transcript(v: Record<string, unknown>): Transcript {
+  return {messages: array(v.messages).map(message), tools: array(v.tools).map(tool),
+    steering: v.steering === undefined ? [] : array(v.steering).map(steeringInput)};
+}
 export function snapshot(value: unknown): Snapshot {
   const v = record(value);
-  return {session_id: text(v.session_id), seq: seq(v.seq), title: text(v.title),
-    active_run_id: nullableText(v.active_run_id), runs: array(v.runs).map(run),
-    messages: array(v.messages).map(message), tools: array(v.tools).map(tool)};
+  const question = v.question == null ? null : record(v.question);
+  const active = nullableText(v.active_run_id);
+  if (question && question.run_id !== active) throw new Error("Question references an inactive run");
+  return {...transcript(v), session_id: text(v.session_id), seq: seq(v.seq), title: text(v.title),
+    active_run_id: active, runs: array(v.runs).map(run),
+    archived_runs: v.archived_runs === undefined ? 0 : seq(v.archived_runs),
+    follow_ups: array(v.follow_ups ?? []).map(value => {
+      const entry = record(value);
+      return {follow_up_id: text(entry.follow_up_id), text: text(entry.text)};
+    }),
+    follow_ups_paused: v.follow_ups_paused === true,
+    question: question ? {
+      question_id: text(question.question_id), run_id: text(question.run_id),
+      question: text(question.question), options: array(question.options).map(text),
+    } : null};
+}
+export function historyPage(value: unknown): {entry: ArchivedRun | null; next_before: number | null} {
+  const v = record(value);
+  if (v.entry === null) return {entry: null, next_before: null};
+  const entry = record(v.entry);
+  return {
+    entry: {...transcript(entry), ordinal: seq(entry.ordinal), run: run(entry.run)},
+    next_before: v.next_before === null ? null : seq(v.next_before),
+  };
 }
 export function notification(value: unknown, instance: string, subscription: string, current: Snapshot): Snapshot {
   const v = record(value), p = record(v.params);
@@ -147,5 +182,12 @@ export class Api {
       throw new RpcError(text(error.message), error.data ? text(record(error.data).kind) : "rpc_error");
     }
     return value.result;
+  }
+  async exportSession(sessionId: string, through: number): Promise<Blob> {
+    const response = await fetch("/v1/session/export", {method: "POST",
+      headers: {...this.headers, "Content-Type": "application/json"},
+      body: JSON.stringify({session_id: sessionId, through})});
+    if (!response.ok) throw new Error("Cannot export this session (HTTP " + response.status + ")");
+    return response.blob();
   }
 }

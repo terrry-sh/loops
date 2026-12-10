@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 type Provider = Literal["demo", "anthropic", "copilot"]
+type ExtraToolName = Literal["diff", "session_search"]
+EXTRA_TOOL_NAMES: tuple[ExtraToolName, ...] = ("diff", "session_search")
+type ModelFormat = Literal[
+    "anthropic_messages", "chat_completions", "responses", "scripted_demo"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +47,7 @@ class ToolDefinition:
     name: str
     description: str
     input_schema_json: str
+    category: Literal["core", "extra"] = "core"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,10 +88,25 @@ class RunRequest:
     history: tuple[Message, ...] = ()
     max_model_requests: int = 16
     max_tool_calls_per_reply: int = 16
+    context_window_tokens: int | None = None
+    output_reserve_tokens: int = 1024
 
     def __post_init__(self) -> None:
         if self.max_model_requests < 1 or self.max_tool_calls_per_reply < 1:
             raise ValueError("Run budgets must be positive")
+        if self.output_reserve_tokens < 0 or (
+            self.context_window_tokens is not None
+            and self.context_window_tokens <= self.output_reserve_tokens
+        ):
+            raise ValueError("Context window must exceed the output reserve")
+
+
+@dataclass(frozen=True, slots=True)
+class ContextBudget:
+    estimated_input_tokens: int
+    input_budget_tokens: int
+    compacted_messages: int = 0
+    shortened_results: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +143,16 @@ class IncompleteResponse:
     reason: Literal["length"] = "length"
 
 
+@dataclass(frozen=True, slots=True)
+class ContextWindowExceeded:
+    estimated_input_tokens: int
+    input_budget_tokens: int
+
+
 type RunError = (
-    ModelError | RequestLimitReached | InvalidModelReply | IncompleteResponse
+    ModelError
+    | RequestLimitReached
+    | InvalidModelReply
+    | IncompleteResponse
+    | ContextWindowExceeded
 )

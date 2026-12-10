@@ -1,13 +1,16 @@
 """A lazy agent run expressed as Eppect generators with awaited lifecycle events."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Never
+from typing import Literal, Never
 from uuid import uuid4
 
 from eppect import Effect, Exit, fail
 
+from vega_punk.context_budget import fit_context
 from vega_punk.domain import (
     AssistantMessage,
+    ContextWindowExceeded,
     IncompleteResponse,
     InvalidModelReply,
     Message,
@@ -25,6 +28,7 @@ from vega_punk.domain import (
 from vega_punk.effects import Gen, fn
 from vega_punk.services import (
     AgentRequirements,
+    DescribedModel,
     Events,
     EventsKey,
     MessageAdded,
@@ -34,12 +38,18 @@ from vega_punk.services import (
     ModelStarted,
     RunFinished,
     RunStarted,
+    RunTools,
     StreamingModel,
     ToolFinished,
     ToolsKey,
     ToolStarted,
     emit,
 )
+
+type SteeringBoundary = Literal["next_request", "end_turn", "request_limit"]
+type TakeSteering = Callable[
+    [SteeringBoundary], Effect[tuple[UserMessage, ...], Never, Never]
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +63,11 @@ class _State:
 
 @fn
 def run_agent(
-    request: RunRequest, *, run_id: str | None = None
+    request: RunRequest,
+    *,
+    run_id: str | None = None,
+    take_steering: TakeSteering | None = None,
+    prepare: Effect[None] | None = None,
 ) -> Gen[RunResult, RunError, AgentRequirements]:
     """Each execution gets fresh identities, conversation state, and a generator."""
     identity = run_id or uuid4().hex
@@ -65,23 +79,76 @@ def run_agent(
         return emit(RunFinished(identity, outcome))
 
     # Effect finalization protects terminal delivery during cancellation.
-    return (yield from _run(request, state).on_exit(finished))
+    return (yield from _run(request, state, take_steering, prepare).on_exit(finished))
 
 
 @fn
 def _run(
-    request: RunRequest, state: _State
+    request: RunRequest,
+    state: _State,
+    take_steering: TakeSteering | None,
+    prepare: Effect[None] | None,
 ) -> Gen[RunResult, RunError, AgentRequirements]:
     yield from emit(RunStarted(state.run_id))
+    if prepare is not None:
+        yield from prepare
+    final_text: str | None = None
+    previous_messages: tuple[Message, ...] = ()
+    steering_ids: frozenset[str] = frozenset()
     while True:
-        if state.requests >= request.max_model_requests:
+        at_limit = state.requests >= request.max_model_requests
+        boundary: SteeringBoundary = (
+            "end_turn" if final_text is not None else "next_request"
+        )
+        if at_limit:
+            boundary = "request_limit"
+        # Poll after a complete assistant/tool group, including a text-only stop.
+        steering = (yield from take_steering(boundary)) if take_steering else ()
+        if final_text is not None and (at_limit or not steering):
+            return RunResult(
+                state.run_id, state.messages, state.requests, final_text, state.usage
+            )
+        if at_limit:
             return (yield from fail(RequestLimitReached(request.max_model_requests)))
         tools = yield from ToolsKey.read()
-        value = ModelRequest(request.instructions, state.messages, tools.definitions)
+        history = state.messages + steering
+        value = ModelRequest(request.instructions, history, tools.definitions)
+        context = None
+        history_count = len(request.history)
+        if request.context_window_tokens is not None:
+            prepared = fit_context(
+                value,
+                state.run_id,
+                history_count,
+                request.context_window_tokens,
+                request.output_reserve_tokens,
+            )
+            if isinstance(prepared, ContextWindowExceeded):
+                return (yield from fail(prepared))
+            value, history_count, context = prepared
+        prefix = 0
+        for prior, current in zip(previous_messages, value.messages):
+            if prior != current:
+                break
+            prefix += 1
+        steering_ids = steering_ids.union(message.message_id for message in steering)
         message_id = uuid4().hex
-        yield from emit(ModelStarted(state.run_id, state.requests + 1))
-        events = yield from EventsKey.read()
         model = yield from ModelKey.read()
+        yield from emit(
+            ModelStarted(
+                state.run_id,
+                state.requests + 1,
+                value,
+                model.request_format if isinstance(model, DescribedModel) else None,
+                prefix,
+                history_count,
+                steering_ids,
+                prefix < len(previous_messages),
+                context,
+            )
+        )
+        previous_messages = value.messages
+        events = yield from EventsKey.read()
         if isinstance(model, StreamingModel):
             progress = _TextProgress(state.run_id, message_id, events)
             yield from events.emit(MessageStarted(state.run_id, message_id))
@@ -98,22 +165,21 @@ def _run(
         if error is not None:
             return (yield from fail(error))
         message = AssistantMessage(message_id, reply.content, reply.tool_calls)
-        messages = state.messages + (message,)
+        messages = history + (message,)
         requests = state.requests + 1
         usage = state.usage.add(reply.usage)
         yield from emit(MessageAdded(state.run_id, message))
-        if reply.finish_reason == "stop":
-            return RunResult(state.run_id, messages, requests, reply.content, usage)
+        final_text = reply.content if reply.finish_reason == "stop" else None
         # Tool order and awaited sinks are the backpressure boundary.
         results: list[ToolResult] = []
-        for call in reply.tool_calls:
+        for call in message.tool_calls:
             results.append((yield from _execute(state.run_id, call)))
         state = _State(
             state.run_id,
             messages + tuple(results),
             requests,
             usage,
-            state.call_ids.union(call.call_id for call in reply.tool_calls),
+            state.call_ids.union(call.call_id for call in message.tool_calls),
         )
 
 
@@ -164,6 +230,11 @@ def _execute(
 ) -> Gen[ToolResult, Never, ToolsKey | EventsKey]:
     yield from emit(ToolStarted(run_id, call))
     tools = yield from ToolsKey.read()
-    result = yield from tools.execute(call)
+    effect = (
+        tools.execute_in_run(call, run_id)
+        if isinstance(tools, RunTools)
+        else tools.execute(call)
+    )
+    result = yield from effect
     yield from emit(ToolFinished(run_id, result))
     return result

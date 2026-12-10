@@ -19,14 +19,65 @@ The TUI calls Vega-punk's session controller directly in the same Python process
 It displays streamed replies, tool results, and run status. Press **Ctrl+S** to
 send a prompt, **Enter** to insert a newline, **Esc** to cancel the selected
 session's run, **Ctrl+N** to start a new session, and **Ctrl+Q** to quit. Use the
-session picker to reopen conversations. Add `--state-file /path/to/sessions.json`
-to save and reopen sessions across launches.
+session picker to reopen conversations. Open the picker and type to search
+session titles. Use **History** to browse older runs within the selected session.
+
+While a run is active, use **Steer** in either frontend to send new guidance.
+In the terminal, **Ctrl+S** also submits a steer. The current response and its
+tool calls finish, then the next model request includes the guidance in the
+same run. Use **Esc** in the terminal or **Stop** in the browser to interrupt
+the run. If the run ends while guidance is still pending, it stays visible as
+undelivered.
+
+Use **Queue next** or **Alt+Enter** to add a separate follow-up while the current
+task is running. Follow-ups run in order after success. A stop, failure, or
+restart pauses unstarted follow-ups so you can resume or remove them.
+
+## Project context and saved sessions
+
+Place an `AGENTS.md` in the selected workspace root. Vega-punk reads the file
+at startup and adds it to the model instructions for each task. Restart to pick
+up changes to the file.
+
+Both CLI frontends save sessions by default. Reopen the same workspace and
+provider to resume, even if you choose a different model. Use `--state-file`
+for a specific database or `--ephemeral` for a temporary session.
+Earlier runs remain available in **History**. Choose a finished run to fork a
+new session or export a JSONL copy through that point. In the terminal, use
+**Runs** for recent work or **History** for archived work.
+
+Model requests compact their input when estimated token usage reaches the
+configured budget. Set `--context-window` for the model you are using.
+[Session storage and backups](docs/session-persistence.md)
+
+Use **Inspect request** on a run in the browser or **Inspect** in the terminal
+to see the system instructions, source sections, provider, model, and tool
+definitions. Switch requests to inspect the conversation context and steering
+available at each step. The inspector also shows the estimated input budget and
+what compaction changed. In **History**, open the same inspector for an archived run.
 
 ## Models and tools
 
-Both frontends default to the scripted demo and read-only file tools. The
-`--allow-edits` and `--allow-commands` flags independently enable workspace
-edits and host command execution.
+Use `read` with optional line ranges, `ls` to list a directory, `glob` to find
+paths by pattern, and `grep` to search file contents. On POSIX, the CLI also
+enables `edit`, `write`, `patch`, `bash`, and `run_command` by default. Bash
+can start a background job for a build, test suite, or server. Use `bash_job`
+to inspect or stop a job, and `monitor` to wait for particular output or exit. Use
+`--no-commands` and `--no-edits` to control these capabilities.
+[Workspace edits](docs/workspace-edits.md) · [Command execution](docs/commands.md)
+
+`webfetch` reads a public HTTP or HTTPS URL and returns bounded text and the
+final URL. The CLI enables it independently of shell access. Use
+`--no-webfetch` to disable it.
+
+Core tools are available according to the workspace policy. To opt into `diff`
+or `session_search`, add `--extra-tool diff` or `--extra-tool session_search` to
+either frontend command. Repeat the flag to enable both. Request inspection
+shows which tool definitions are core or extra.
+
+With a live model, the `question` tool can pause a run for input. Pick a suggested
+answer or type your own in either frontend. The scripted demo reads the selected
+file.
 
 ### GitHub Copilot
 
