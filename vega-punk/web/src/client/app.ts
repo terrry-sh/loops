@@ -63,6 +63,9 @@ function controls(): void {
   const active = current?.active_run_id !== null && current !== null;
   const question = current?.question ?? null;
   const steerable = canSteer && current?.runs.at(-1)?.status === "running";
+  const demoQuestion = element("demo-question", HTMLButtonElement);
+  demoQuestion.hidden = model?.demoQuestion !== true || active;
+  demoQuestion.disabled = !online || !current || submitting || active;
   prompt.disabled = send.disabled = !online || !current || submitting || question !== null || (active && !steerable);
   prompt.hidden = send.hidden = question !== null;
   queueButton.hidden = !canQueue || !active || question !== null;
@@ -424,7 +427,7 @@ async function connect(token: string): Promise<void> {
     element("demo-badge", HTMLSpanElement).hidden = !model.demo;
     element("file-context", HTMLLabelElement).hidden = !model.demo;
     element("model-note", HTMLParagraphElement).textContent = model.demo
-      ? "Runs locally · Demo model reads the selected file; it does not interpret arbitrary tasks."
+      ? "Runs locally · The scripted demo reads the selected file or asks a test question."
       : "Agent runs locally · Prompts, conversation, and tool results are sent to Anthropic.";
     element("workspace-policy", HTMLSpanElement).textContent = model.allowCommands ? (model.allowEdits ? "Host commands + file edits enabled" : "Host commands enabled")
       : model.allowEdits ? "Workspace edits enabled" : "Read-only workspace tools";
@@ -498,15 +501,21 @@ element("delete-form", HTMLFormElement).addEventListener("submit", event => {
 form.addEventListener("submit", event => {
   event.preventDefault();
   const queued = event.submitter === queueButton;
-  if (!api || !model || !current || (queued ? queueButton.disabled || queueButton.hidden : send.disabled) || !prompt.value.trim()) return;
-  const activeApi = api, before = current, content = prompt.value;
+  const demoQuestion = event.submitter === element("demo-question", HTMLButtonElement);
+  if (!api || !model || !current) return;
+  if (demoQuestion) {
+    if (!online || submitting || !model.demoQuestion || current.active_run_id !== null) return;
+  } else if ((queued ? queueButton.disabled || queueButton.hidden : send.disabled) || !prompt.value.trim()) return;
+  const activeApi = api, before = current, content = demoQuestion ? "Test a watch question" : prompt.value;
   const common = {
     server_instance_id: instance, mutation_id: crypto.randomUUID(), session_id: before.session_id,
     input: [{type: "text", text: content}],
   };
   submitting = true; controls(); notice("");
-  const extensions = runExtensions(model, element("instructions", HTMLInputElement).value,
-    element("file-path", HTMLInputElement).value);
+  const extensions = demoQuestion
+    ? {"vega.demo": {ask_question: true}}
+    : runExtensions(model, element("instructions", HTMLInputElement).value,
+      element("file-path", HTMLInputElement).value);
   const submission = queued
     ? activeApi.rpc("session/follow_ups", {...common, action: "add", run_id: before.active_run_id, extensions})
     : before.active_run_id === null
@@ -514,7 +523,9 @@ form.addEventListener("submit", event => {
       ...common, expected_seq: before.seq, extensions,
     })
     : activeApi.rpc("run/steer", {...common, run_id: before.active_run_id});
-  void submission.then(() => { if (current?.session_id === before.session_id && prompt.value === content) prompt.value = ""; })
+  void submission.then(() => {
+    if (!demoQuestion && current?.session_id === before.session_id && prompt.value === content) prompt.value = "";
+  })
     .catch(error => {
       notice(error instanceof RpcError ? error.message : "Request outcome is unknown. Reconnecting will inspect the session; the task will not be automatically submitted again.");
       void select(before.session_id);

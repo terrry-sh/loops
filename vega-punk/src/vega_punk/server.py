@@ -3,7 +3,7 @@
 import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from pathlib import Path
 
 import msgspec
@@ -15,8 +15,14 @@ from vega_punk.file_io import join_owned
 from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
+COMPANION_METHODS = frozenset(
+    ("initialize", "session/list", "session/status", "run/answer_question")
+)
 
-def create_app(controller: Controller, token: str, static_dir: Path) -> web.Application:
+
+def create_app(
+    controller: Controller, token: str, static_dir: Path, *, companion: bool = False
+) -> web.Application:
     if not token:
         raise ValueError("A nonempty bearer token is required")
     static_root = static_dir.resolve()
@@ -27,10 +33,11 @@ def create_app(controller: Controller, token: str, static_dir: Path) -> web.Appl
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        if request.url.host != "127.0.0.1":
+        host = request.url.host or ""
+        if host != "127.0.0.1" and not (companion and host.endswith(".ts.net")):
             raise web.HTTPForbidden(text="Invalid Host")
         origin = request.headers.get("Origin")
-        if origin is not None and origin != "http://" + request.host:
+        if origin is not None and (companion or origin != "http://" + request.host):
             raise web.HTTPForbidden(text="Origin is not allowed")
         if request.path.startswith("/v1/"):
             supplied = request.headers.get("Authorization", "")
@@ -77,6 +84,8 @@ def create_app(controller: Controller, token: str, static_dir: Path) -> web.Appl
             )
         if not bytes(command.params).lstrip().startswith(b"{"):
             return rpc_error(None, -32600, "Object params required")
+        if companion and command.method not in COMPANION_METHODS:
+            return rpc_error(command.id, -32601, "Method unavailable to companions")
         if (
             command.method != "initialize"
             and request.headers.get("Vega-Protocol-Version") != "1"
@@ -209,13 +218,14 @@ def create_app(controller: Controller, token: str, static_dir: Path) -> web.Appl
         controller.close()
 
     app = web.Application(middlewares=[guard], client_max_size=65536)
-    app.on_shutdown.append(shutdown)
-    app.router.add_get("/healthz", health)
     app.router.add_post("/v1/rpc", rpc)
-    app.router.add_get("/v1/schema", schema)
-    app.router.add_post("/v1/session/export", export)
-    app.router.add_get("/v1/subscriptions/{identity}/events", stream)
-    app.router.add_get("/{path:.*}", static)
+    if not companion:
+        app.on_shutdown.append(shutdown)
+        app.router.add_get("/healthz", health)
+        app.router.add_get("/v1/schema", schema)
+        app.router.add_post("/v1/session/export", export)
+        app.router.add_get("/v1/subscriptions/{identity}/events", stream)
+        app.router.add_get("/{path:.*}", static)
     return app
 
 
@@ -225,6 +235,7 @@ async def serve(
     port: int,
     *,
     token: str | None = None,
+    companion_port: int | None = None,
     model_config: ModelConfig | None = None,
     policy: WorkspacePolicy = WorkspacePolicy(),
     state_file: Path | None = None,
@@ -233,21 +244,47 @@ async def serve(
         raise ValueError("Astro build missing; run 'just web-build' first")
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
-    access_token = token or secrets.token_urlsafe(32)
-    async with open_workspace(
-        root, model_config=model_config, policy=policy, state_file=state_file
-    ) as controller:
-        runner = web.AppRunner(
-            create_app(controller, access_token, static_dir), shutdown_timeout=2
+    if companion_port is not None and (
+        not 1 <= companion_port <= 65535 or companion_port == port
+    ):
+        raise ValueError(
+            "companion port must be between 1 and 65535 and differ from port"
         )
-        try:
-            await runner.setup()
-            await web.TCPSite(runner, "127.0.0.1", port).start()
+    access_token = token or secrets.token_urlsafe(32)
+    async with (
+        open_workspace(
+            root, model_config=model_config, policy=policy, state_file=state_file
+        ) as controller,
+        AsyncExitStack() as listeners,
+    ):
+        app = create_app(controller, access_token, static_dir)
+        runner = web.AppRunner(app, shutdown_timeout=2)
+        await runner.setup()
+        listeners.push_async_callback(
+            lambda: join_owned(asyncio.create_task(runner.cleanup()))
+        )
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        if companion_port is not None:
+            companion_token = secrets.token_urlsafe(32)
+            companion_app = create_app(
+                controller, companion_token, static_dir, companion=True
+            )
+            companion_runner = web.AppRunner(companion_app, shutdown_timeout=2)
+            await companion_runner.setup()
+            listeners.push_async_callback(
+                lambda: join_owned(asyncio.create_task(companion_runner.cleanup()))
+            )
+            await web.TCPSite(companion_runner, "127.0.0.1", companion_port).start()
             print(
-                f"Vega-punk: http://127.0.0.1:{port}\nAccess token: {access_token}\nModel: {controller.provider}/{controller.model}\nTools: {controller.execution_policy}\nSessions: {controller.storage_status}",
+                f"Companion listener: http://127.0.0.1:{companion_port}\n"
+                f"Companion token: {companion_token}",
                 flush=True,
             )
+        print(
+            f"Vega-punk: http://127.0.0.1:{port}\nAccess token: {access_token}\nModel: {controller.provider}/{controller.model}\nTools: {controller.execution_policy}\nSessions: {controller.storage_status}",
+            flush=True,
+        )
+        try:
             await asyncio.Event().wait()
         finally:
             controller.close()
-            await join_owned(asyncio.create_task(runner.cleanup()))

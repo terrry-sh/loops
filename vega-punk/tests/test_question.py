@@ -5,6 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import msgspec
+from aiohttp.test_utils import TestClient, TestServer
 from eppect import succeed
 from textual.widgets import Select, TextArea
 
@@ -12,6 +13,7 @@ from vega_punk import wire as w
 from vega_punk.controller import Controller
 from vega_punk.domain import ModelReply, ModelRequest, ToolCall, ToolResult
 from vega_punk.runtime import open_workspace
+from vega_punk.server import create_app
 from vega_punk.tui import TerminalApp
 
 
@@ -37,15 +39,18 @@ class QuestionModel:
         )
 
 
-async def start(controller: Controller, session_id: str) -> None:
+async def start(
+    controller: Controller, session_id: str, extensions: w.Extensions = w.Extensions()
+) -> None:
     (view,) = await controller.snapshots()
     await controller.mutate(
         w.Start(
             server_instance_id=controller.instance_id,
-            mutation_id="start",
+            mutation_id=f"start-{view.seq}",
             session_id=session_id,
             expected_seq=view.seq,
             input=(w.TextInput(text="Choose a target"),),
+            extensions=extensions,
         )
     )
 
@@ -85,6 +90,87 @@ def answer_request(
 
 
 class QuestionTest(IsolatedAsyncioTestCase):
+    async def test_companion_listener_and_answer_rpcs(self) -> None:
+        with TemporaryDirectory() as directory:
+            async with open_workspace(Path(directory)) as controller:
+                created = await controller.mutate(
+                    w.Create(
+                        server_instance_id=controller.instance_id,
+                        mutation_id="new",
+                        workspace_id="workspace",
+                    )
+                )
+                assert isinstance(created, w.Created)
+                demo = w.Extensions(demo=w.DemoOptions(ask_question=True))
+                await start(controller, created.session_id, demo)
+                pending = await wait_snapshot(controller, pending=True)
+                app = create_app(controller, "phone", Path(directory), companion=True)
+                async with TestClient(TestServer(app)) as client:
+                    headers = {
+                        "Authorization": "Bearer phone",
+                        "Host": "workspace.example.ts.net",
+                        "Vega-Protocol-Version": "1",
+                    }
+                    status_request = {
+                        "jsonrpc": "2.0",
+                        "id": "status",
+                        "method": "session/status",
+                        "params": {"session_id": created.session_id},
+                    }
+                    async with client.post("/v1/rpc", json=status_request) as response:
+                        self.assertEqual(response.status, 401)
+                    async with client.post(
+                        "/v1/rpc",
+                        json=status_request,
+                        headers={
+                            **headers,
+                            "Origin": "https://workspace.example.ts.net",
+                        },
+                    ) as response:
+                        self.assertEqual(response.status, 403)
+                    async with client.post(
+                        "/v1/rpc", json=status_request, headers=headers
+                    ) as response:
+                        self.assertEqual(response.status, 200)
+                        result = (await response.json())["result"]
+                        self.assertNotIn("messages", result)
+                        self.assertEqual(
+                            result["question"]["options"], ["README", "Tests"]
+                        )
+                    self.assertFalse(controller.subscriptions)
+                    async with client.post(
+                        "/v1/rpc",
+                        json={**status_request, "method": "session/attach"},
+                        headers=headers,
+                    ) as response:
+                        self.assertEqual(
+                            (await response.json())["error"]["code"], -32601
+                        )
+                    req = answer_request(controller, pending, "README")
+                    body = msgspec.json.encode(req)
+                    for _ in range(2):
+                        async with client.post(
+                            "/v1/rpc",
+                            data=body,
+                            headers={**headers, "Content-Type": "application/json"},
+                        ) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertIn("result", await response.json())
+                    finished = await wait_snapshot(controller, pending=False)
+                    self.assertEqual(finished.runs[-1].status, "completed")
+                    self.assertEqual(
+                        finished.messages[-1].parts[-1].text,
+                        "Test answer received: README",
+                    )
+
+                    await start(controller, created.session_id, demo)
+                    next_question = await wait_snapshot(controller, pending=True)
+                    assert next_question.question is not None
+                    assert pending.question is not None
+                    self.assertNotEqual(
+                        next_question.question.question_id, pending.question.question_id
+                    )
+
     async def test_answer_rpc_resumes_model_and_persists_the_reply(self) -> None:
         model = QuestionModel()
         with (

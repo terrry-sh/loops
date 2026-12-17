@@ -76,8 +76,8 @@ either frontend command. Repeat the flag to enable both. Request inspection
 shows which tool definitions are core or extra.
 
 With a live model, the `question` tool can pause a run for input. Pick a suggested
-answer or type your own in either frontend. The scripted demo reads the selected
-file.
+answer or type your own. In the web frontend, **Try a watch question** tests the
+same reply flow with the scripted demo and no model credentials.
 
 ### GitHub Copilot
 
@@ -126,6 +126,8 @@ existing clients. `VEGA_PUNK_MODEL` is the model environment variable. Existing
 `VEGA_MODEL` settings still work.
 
 - [Local web controller](docs/local-web.md)
+- [iPhone and Garmin companion setup (Tailscale)](docs/companion-setup.md)
+- [Garmin mode design](docs/garmin-mode.md)
 - [Headless agent API](docs/agent-core.md)
 - [Anthropic adapter](docs/anthropic.md)
 - [Architecture decision records](docs/adr/)

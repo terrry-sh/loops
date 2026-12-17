@@ -1,0 +1,32 @@
+name: VegaCompanion
+packages:
+  ConnectIQ:
+    url: https://github.com/garmin/connectiq-companion-app-sdk-ios
+    exactVersion: 1.8.0
+targets:
+  VegaCompanion:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Sources]
+    dependencies:
+      - package: ConnectIQ
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.vegapunk.companion
+      TARGETED_DEVICE_FAMILY: "1"
+      SWIFT_VERSION: "5.0"
+      OTHER_LDFLAGS: "$(inherited) -ObjC"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Vega
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        CFBundleURLTypes:
+          - CFBundleURLSchemes: [vega-punk-ciq-5b5414fc]
+        LSApplicationQueriesSchemes: [gcm-ciq]
+        NSBluetoothAlwaysUsageDescription: Vega uses Bluetooth to exchange questions and answers with your Garmin watch.
+        UIBackgroundModes: [bluetooth-central]

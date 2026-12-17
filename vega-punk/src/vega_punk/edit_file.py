@@ -10,14 +10,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
-from typing import Literal, Never, cast
+from typing import Annotated, Literal, Never, cast
 from uuid import uuid4
 
+import msgspec
 from eppect import Effect, fail, from_awaitable
 
+from vega_punk import wire as w
 from vega_punk.domain import ToolDefinition, ToolError
 from vega_punk.effects import Gen, fn
 from vega_punk.file_io import run_owned
+
+MAX_EDITS = 16
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict[str, str]:
@@ -74,12 +78,30 @@ class _Snapshot:
     data: bytes
 
 
+class _Replacement(w.Record, frozen=True, kw_only=True):
+    old_text: str
+    new_text: str
+
+
+class _EditArguments(w.Record, frozen=True, kw_only=True):
+    path: str
+    old_text: str | msgspec.UnsetType = msgspec.UNSET
+    new_text: str | msgspec.UnsetType = msgspec.UNSET
+    edits: (
+        Annotated[
+            tuple[_Replacement, ...], msgspec.Meta(min_length=1, max_length=MAX_EDITS)
+        ]
+        | msgspec.UnsetType
+    ) = msgspec.UNSET
+
+
 @dataclass(frozen=True)
 class FileChange:
     path: str
     mode: Literal["create", "edit", "write", "delete"]
     content: str = ""
     old_text: str = ""
+    edits: tuple[_Replacement, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +126,30 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _replace_text(
+    original: str, replacements: tuple[_Replacement, ...], path: str
+) -> str:
+    matches: list[tuple[int, int, str]] = []
+    for edit in replacements:
+        if not edit.old_text or edit.old_text == edit.new_text:
+            raise ValueError("old_text must be nonempty and different from new_text")
+        start = original.find(edit.old_text)
+        if start < 0:
+            raise ValueError(f"old_text was not found in {path}; read the file again")
+        if original.find(edit.old_text, start + 1) >= 0:
+            raise ValueError(f"old_text is ambiguous in {path}; include more context")
+        matches.append((start, start + len(edit.old_text), edit.new_text))
+    matches.sort()
+    pieces: list[str] = []
+    previous = 0
+    for start, end, replacement in matches:
+        if start < previous:
+            raise ValueError(f"Edits overlap in {path}; combine the replacements")
+        pieces.extend((original[previous:start], replacement))
+        previous = end
+    return "".join(pieces) + original[previous:]
+
+
 @dataclass(frozen=True)
 class WorkspaceFiles:
     root: Path
@@ -120,16 +166,28 @@ class WorkspaceFiles:
             raise ValueError("root must be a directory")
 
     @contextmanager
-    def _parent(self, relative: str) -> Iterator[tuple[int, str]]:
-        parts = Path(relative).parts
-        descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    def _parent(
+        self, relative: str, *, create_missing: Event | None = None
+    ) -> Iterator[tuple[int, str]]:
+        parts = _relative_path(relative).parts
+        open_directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(self.root, open_directory)
         try:
             for part in parts[:-1]:
-                following = os.open(
-                    part,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=descriptor,
-                )
+                try:
+                    following = os.open(part, open_directory, dir_fd=descriptor)
+                except FileNotFoundError:
+                    if create_missing is None:
+                        raise
+                    if create_missing.is_set():
+                        raise ValueError(
+                            "Write cancelled before creating parent directory"
+                        )
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                    except FileExistsError:
+                        pass
+                    following = os.open(part, open_directory, dir_fd=descriptor)
                 os.close(descriptor)
                 descriptor = following
             yield descriptor, parts[-1]
@@ -190,16 +248,21 @@ class WorkspaceFiles:
             self._lock.release()
 
     def _prepare(self, change: FileChange) -> _PreparedChange:
-        with self._parent(change.path) as (parent, name):
-            try:
+        try:
+            with self._parent(change.path) as (parent, name):
                 if change.mode == "create":
-                    os.stat(name, dir_fd=parent, follow_symlinks=False)
-                    raise ValueError(f"{change.path} already exists")
-                before = self._snapshot(parent, name)
-            except FileNotFoundError:
-                if change.mode not in ("write", "create"):
-                    raise
-                before = None
+                    try:
+                        os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        before = None
+                    else:
+                        raise ValueError(f"{change.path} already exists")
+                else:
+                    before = self._snapshot(parent, name)
+        except FileNotFoundError:
+            if change.mode != "write":
+                raise
+            before = None
         old = "" if before is None else before.data.decode("utf-8")
         if before is not None and (
             not before.info.st_mode & 0o222 or before.info.st_mode & 0o7000
@@ -207,20 +270,10 @@ class WorkspaceFiles:
             raise ValueError("File has read-only or special permission bits")
         new = change.content
         if change.mode == "edit":
-            if not change.old_text or change.old_text == new:
-                raise ValueError(
-                    "old_text must be nonempty and different from new_text"
-                )
-            first = old.find(change.old_text)
-            if first < 0:
-                raise ValueError(
-                    f"old_text was not found in {change.path}; read the file again"
-                )
-            if old.find(change.old_text, first + 1) >= 0:
-                raise ValueError(
-                    f"old_text is ambiguous in {change.path}; include more context"
-                )
-            new = old[:first] + new + old[first + len(change.old_text) :]
+            replacements = change.edits or (
+                _Replacement(old_text=change.old_text, new_text=new),
+            )
+            new = _replace_text(old, replacements, change.path)
         if change.mode == "delete" and old != change.old_text:
             raise ValueError(f"{change.path} does not match the expected content")
         if len(new.encode()) > self.max_bytes:
@@ -228,7 +281,13 @@ class WorkspaceFiles:
         return _PreparedChange(change, before, old, new)
 
     def _apply_prepared(self, item: _PreparedChange, cancelled: Event) -> str:
-        with self._parent(item.change.path) as (parent, name):
+        create_missing = (
+            cancelled if item.change.mode == "write" and item.before is None else None
+        )
+        with self._parent(item.change.path, create_missing=create_missing) as (
+            parent,
+            name,
+        ):
             if item.change.mode == "delete":
                 assert item.before is not None
                 self._check_unchanged(parent, name, item.before)
@@ -341,6 +400,23 @@ class EditFile:
 
     @property
     def definition(self) -> ToolDefinition:
+        if self.name == "edit":
+            return ToolDefinition(
+                "edit",
+                f"Apply up to {MAX_EDITS} exact replacements to one UTF-8 workspace file in one commit. "
+                "Use path and edits, with old_text and new_text in each item. Every old_text must match "
+                "exactly once in the original file and matches must not overlap. "
+                "A single edit also accepts top-level old_text and new_text. Returns hashes and a diff preview.",
+                '{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},'
+                '"new_text":{"type":"string"},"edits":{"type":"array","minItems":1,'
+                f'"maxItems":{MAX_EDITS},'
+                '"items":{"type":"object","properties":{"old_text":{"type":"string"},'
+                '"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},'
+                '"required":["path"],"oneOf":[{"required":["edits"],'
+                '"not":{"anyOf":[{"required":["old_text"]},{"required":["new_text"]}]}},'
+                '{"required":["old_text","new_text"],"not":{"required":["edits"]}}],'
+                '"additionalProperties":false}',
+            )
         return ToolDefinition(
             self.name,
             "Replace exactly one occurrence of old_text in an existing regular UTF-8 workspace file. "
@@ -351,7 +427,12 @@ class EditFile:
         )
 
     def execute(self, arguments_json: str) -> Effect[str, ToolError, Never]:
-        return _execute(self.files, arguments_json, mode="edit")
+        return _execute(
+            self.files,
+            arguments_json,
+            mode="edit",
+            allow_edits_array=self.name == "edit",
+        )
 
 
 @dataclass(frozen=True)
@@ -364,7 +445,7 @@ class CreateFile:
         return ToolDefinition(
             "write" if self.overwrite else "create_file",
             (
-                "Write the complete contents of one UTF-8 workspace file in an existing directory. "
+                "Write the complete contents of one UTF-8 workspace file, creating missing parent directories. "
                 if self.overwrite
                 else "Create one new UTF-8 workspace file in an existing directory, failing if the path exists. "
             )
@@ -381,24 +462,58 @@ class CreateFile:
 
 @fn
 def _execute(
-    files: WorkspaceFiles, raw: str, *, mode: Literal["create", "write", "edit"]
+    files: WorkspaceFiles,
+    raw: str,
+    *,
+    mode: Literal["create", "write", "edit"],
+    allow_edits_array: bool = False,
 ) -> Gen[str, ToolError]:
     try:
-        fields = (
-            {"path", "old_text", "new_text"} if mode == "edit" else {"path", "content"}
-        )
-        values = _arguments(raw, fields, files.max_bytes)
+        if allow_edits_array:
+            change = _parse_edit(raw, files.max_bytes)
+        else:
+            fields = (
+                {"path", "old_text", "new_text"}
+                if mode == "edit"
+                else {"path", "content"}
+            )
+            values = _arguments(raw, fields, files.max_bytes)
+            change = FileChange(
+                values["path"],
+                mode,
+                values.get("content", values.get("new_text", "")),
+                values.get("old_text", ""),
+            )
     except (ValueError, UnicodeError, RecursionError) as error:
         return (yield from fail(ToolError("Invalid file arguments: " + str(error))))
-    change = FileChange(
-        values["path"],
-        mode,
-        values.get("content", values.get("new_text", "")),
-        values.get("old_text", ""),
-    )
     value = yield from from_awaitable(
         lambda: run_owned(lambda cancelled: files.apply((change,), cancelled))
     )
     if isinstance(value, ToolError):
         return (yield from fail(value))
     return value
+
+
+def _parse_edit(raw: str, maximum: int) -> FileChange:
+    data = raw.encode()
+    if len(data) > maximum * 12 + 4096:
+        raise ValueError("Arguments exceed the byte limit")
+    w.validate_json(data)
+    edit = msgspec.json.decode(data, type=_EditArguments)
+    path = _relative_path(edit.path).as_posix()
+    replacements: tuple[_Replacement, ...]
+    if edit.edits is msgspec.UNSET:
+        if not isinstance(edit.old_text, str) or not isinstance(edit.new_text, str):
+            raise ValueError("Supply edits or both old_text and new_text")
+        replacements = (_Replacement(old_text=edit.old_text, new_text=edit.new_text),)
+    else:
+        if edit.old_text is not msgspec.UNSET or edit.new_text is not msgspec.UNSET:
+            raise ValueError("Use edits or top-level old_text and new_text")
+        replacements = edit.edits
+    if any(
+        len(value.encode()) > maximum
+        for item in replacements
+        for value in (item.old_text, item.new_text)
+    ):
+        raise ValueError("Replacement exceeds the file byte limit")
+    return FileChange(path, "edit", edits=replacements)

@@ -1,6 +1,13 @@
 import {array, record, text} from "./protocol.ts";
 
-export interface ModelInfo { provider: "demo" | "anthropic" | "copilot"; model: string; demo: boolean; allowEdits: boolean; allowCommands: boolean }
+export interface ModelInfo {
+  provider: "demo" | "anthropic" | "copilot";
+  model: string;
+  demo: boolean;
+  demoQuestion: boolean;
+  allowEdits: boolean;
+  allowCommands: boolean;
+}
 export function modelInfo(value: unknown): ModelInfo {
   const v = record(value), provider = text(v.provider), model = text(v.model);
   if (provider !== "demo" && provider !== "anthropic" && provider !== "copilot") throw new Error("Unsupported model provider");
@@ -11,7 +18,11 @@ export function modelInfo(value: unknown): ModelInfo {
   if (policy !== "read_only" && policy !== "workspace_edits" && policy !== "host_commands") throw new Error("Unsupported execution policy");
   const edits = v.file_edits === undefined ? (policy === "workspace_edits") : v.file_edits;
   if (typeof edits !== "boolean") throw new Error("Invalid file-edit policy");
-  return {provider, model, demo: provider === "demo", allowEdits: edits, allowCommands: policy === "host_commands"};
+  const demo = provider === "demo";
+  return {
+    provider, model, demo, demoQuestion: demo && extensions.includes("vega.demo_question"),
+    allowEdits: edits, allowCommands: policy === "host_commands",
+  };
 }
 export function runExtensions(info: ModelInfo, instructions: string, readPath: string): object {
   return info.demo

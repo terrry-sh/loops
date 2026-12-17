@@ -5,18 +5,20 @@ from typing import Literal
 import msgspec
 
 from vega_punk import wire as w
+from vega_punk.demo_model import DEMO_QUESTION
 from vega_punk.domain import AssistantMessage, Message, UserMessage
 from vega_punk.services import ModelStarted
 
 
 def instruction_sections(
-    project: str, task: str, demo_file: str | None
+    project: str, task: str, demo: w.DemoOptions | None
 ) -> tuple[w.InstructionSection, ...]:
     sections: list[w.InstructionSection] = []
-    if demo_file is not None:
-        sections.append(
-            w.InstructionSection(source="demo", text=f"vega-demo-file:{demo_file}\n")
+    if demo is not None:
+        script = (
+            DEMO_QUESTION if demo.ask_question else f"vega-demo-file:{demo.read_path}"
         )
+        sections.append(w.InstructionSection(source="demo", text=script + "\n"))
     if project:
         sections.append(
             w.InstructionSection(

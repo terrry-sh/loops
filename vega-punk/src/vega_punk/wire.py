@@ -104,6 +104,7 @@ class TextInput(Record, frozen=True, kw_only=True, tag="text", tag_field="type")
 class DemoOptions(Record, frozen=True, kw_only=True):
     read_path: Annotated[str, msgspec.Meta(min_length=1, max_length=256)] = "README.md"
     instructions: Annotated[str, msgspec.Meta(max_length=2000)] = ""
+    ask_question: bool = False
 
 
 class RunOptions(Record, frozen=True, kw_only=True):
@@ -430,6 +431,15 @@ class Listed(Record, frozen=True, kw_only=True):
     next_cursor: Id | None = None
 
 
+class SessionStatus(Record, frozen=True, kw_only=True):
+    server_instance_id: str
+    session_id: str
+    seq: Seq
+    active_run_id: str | None
+    run: RunView | None
+    question: QuestionView | None
+
+
 class Attached(Record, frozen=True, kw_only=True):
     server_instance_id: str
     subscription_id: str
@@ -474,6 +484,7 @@ type RpcResult = (
     | Created
     | Deleted
     | Listed
+    | SessionStatus
     | HistoryPage
     | RunInspection
     | Attached

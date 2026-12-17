@@ -203,7 +203,7 @@ class Controller:
                 "vega.session_history",
                 "vega.run_inspection",
             )
-            + (("vega.demo",) if self.provider == "demo" else ()),
+            + (("vega.demo", "vega.demo_question") if self.provider == "demo" else ()),
             storage_status=self.storage_status,
             capabilities=w.Capabilities(
                 text_deltas=self.provider != "demo",
@@ -315,6 +315,17 @@ class Controller:
                 return self._mutate(w.decode_params(raw, w.Cancel))
             case "session/list":
                 return self._list_sessions(w.decode_params(raw, w.ListSessions))
+            case "session/status":
+                params = w.decode_params(raw, w.Attach)
+                snapshot = self._session(params.session_id).snapshot
+                return w.SessionStatus(
+                    server_instance_id=self.instance_id,
+                    session_id=snapshot.session_id,
+                    seq=snapshot.seq,
+                    active_run_id=snapshot.active_run_id,
+                    run=snapshot.runs[-1] if snapshot.runs else None,
+                    question=snapshot.question,
+                )
             case "session/attach":
                 return self._attach(w.decode_params(raw, w.Attach))
             case "session/history":
@@ -557,7 +568,7 @@ class Controller:
         sections = instruction_sections(
             self.project_instructions,
             extensions.run.instructions or demo.instructions,
-            demo.read_path if self.provider == "demo" else None,
+            demo if self.provider == "demo" else None,
         )
         identity = uuid4().hex
         run = w.RunView(run_id=identity, status="running")

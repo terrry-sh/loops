@@ -12,6 +12,96 @@ from vega_punk.workspace import WorkspacePolicy, workspace_tools
 
 
 class WorkspaceToolsTest(IsolatedAsyncioTestCase):
+    @skipUnless(os.name == "posix", "POSIX edits required")
+    async def test_edit_batch_matches_original_and_commits_once(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "one.txt"
+            target.write_bytes(b"alpha\r\nbeta\r\nrepeat repeat\r\n")
+            target.chmod(0o750)
+            registry = workspace_tools(root, WorkspacePolicy(allow_edits=True))
+
+            async def edit(replacements: list[dict[str, str]]):
+                return await run_value_async(
+                    registry.execute(
+                        ToolCall(
+                            "batch",
+                            "edit",
+                            json.dumps({"path": "one.txt", "edits": replacements}),
+                        )
+                    )
+                )
+
+            original = target.read_bytes()
+            for old in ("missing", "repeat", "alpha\r\nbeta"):
+                with self.subTest(old=old):
+                    invalid = await edit(
+                        [
+                            {"old_text": "alpha", "new_text": "replacement"},
+                            {"old_text": old, "new_text": "changed"},
+                        ]
+                    )
+                    self.assertTrue(invalid.is_error)
+                    self.assertEqual(target.read_bytes(), original)
+
+            # Replacements are deliberately out of order. One inserts the old
+            # text from the other edit, which must only replace its original match.
+            result = await edit(
+                [
+                    {"old_text": "beta", "new_text": "alpha"},
+                    {"old_text": "alpha", "new_text": "new"},
+                ]
+            )
+            self.assertFalse(result.is_error, result.content)
+            self.assertEqual(target.read_bytes(), b"new\r\nalpha\r\nrepeat repeat\r\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o750)
+            self.assertFalse(json.loads(result.content)["created"])
+
+    @skipUnless(os.name == "posix", "POSIX edits required")
+    async def test_write_creates_parents_and_rejects_symlink_components(self) -> None:
+        with TemporaryDirectory() as directory, TemporaryDirectory() as external:
+            root = Path(directory)
+            outside = Path(external)
+            registry = workspace_tools(
+                root, WorkspacePolicy(allow_edits=True), max_bytes=64
+            )
+
+            async def write(name: str, path: str, content: str):
+                return await run_value_async(
+                    registry.execute(
+                        ToolCall(
+                            name, name, json.dumps({"path": path, "content": content})
+                        )
+                    )
+                )
+
+            oversized = await write("write", "rejected/a/file.txt", "x" * 65)
+            self.assertTrue(oversized.is_error)
+            self.assertFalse((root / "rejected").exists())
+            self.assertTrue(
+                (await write("create_file", "missing/file.txt", "data")).is_error
+            )
+            self.assertFalse((root / "missing").exists())
+
+            result = await write("write", "src/generated/setup.txt", "hello\n")
+            self.assertFalse(result.is_error, result.content)
+            self.assertTrue(json.loads(result.content)["created"])
+            self.assertEqual((root / "src/generated/setup.txt").read_text(), "hello\n")
+            self.assertEqual((root / "src/generated").stat().st_mode & 0o077, 0)
+            (root / "src/link").symlink_to(outside, target_is_directory=True)
+            self.assertTrue(
+                (await write("write", "src/link/new/file.txt", "outside")).is_error
+            )
+            self.assertFalse((outside / "new").exists())
+            self.assertTrue(
+                (
+                    await write(
+                        "write", "src/generated/setup.txt/another.txt", "blocked"
+                    )
+                ).is_error
+            )
+            self.assertEqual((root / "src/generated/setup.txt").read_text(), "hello\n")
+
     async def test_glob_lists_matching_paths_and_read_accepts_line_ranges(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)

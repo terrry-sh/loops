@@ -52,9 +52,10 @@ reconciliation fails, task input stays disabled until reconnect. Deleting the
 last session clears the transcript; choose New session explicitly to continue.
 
 The **scripted demo model is not an LLM**. It reads the file selected under
-Task context (README.md by default) and returns its contents. It does not interpret
-arbitrary tasks. This makes the controller and tool path reproducible without API
-credentials. For live tasks, use `just serve --provider anthropic --model YOUR_MODEL_ID`
+Task context (README.md by default) and returns its contents. **Try a watch
+question** starts a separate scripted task that asks a two-choice question and
+waits for a reply, useful for checking the [iPhone and Garmin setup](companion-setup.md).
+Both paths run without API credentials. For live tasks, use `just serve --provider anthropic --model YOUR_MODEL_ID`
 with `ANTHROPIC_API_KEY`, or `just serve --provider copilot --model YOUR_MODEL_ID`
 with `COPILOT_GITHUB_TOKEN`. See [model setup](../README.md#models-and-tools).
 Live tasks send prompts, history, and tool results to the selected provider.
@@ -110,7 +111,9 @@ run. Reattaching to the same backend shows an unanswered question again.
 Cancelling a run or recovering an interrupted run clears its pending question.
 
 Explicit extensions are advertised: `vega.demo` carries the selected file and
-legacy demo instructions (demo mode only); `vega.run` carries ordinary instructions;
+legacy demo instructions (demo mode only). When `vega.demo_question` is advertised,
+set `extensions["vega.demo"]["ask_question"]` to `true` to run the scripted question
+instead. `vega.run` carries ordinary instructions;
 `vega.snapshot_notifications` includes a full authoritative snapshot
 with each event. The client replaces its projection from that snapshot. Individual
 event data still carries run/message/tool updates. Complete text messages are

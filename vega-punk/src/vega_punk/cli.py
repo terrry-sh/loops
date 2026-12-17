@@ -99,6 +99,11 @@ def main() -> None:
     )
     serve_command.add_argument("--web-dist", type=Path, default=Path("web/dist"))
     serve_command.add_argument("--port", type=int, default=7440)
+    serve_command.add_argument(
+        "--companion-port",
+        type=int,
+        help="Enable a separate loopback companion listener",
+    )
     tui_command = commands.add_parser(
         "tui", parents=[shared], help="Open the terminal frontend"
     )
@@ -191,11 +196,13 @@ def main() -> None:
 
             web_dist: Path = arguments.web_dist
             port: int = arguments.port
+            companion_port: int | None = arguments.companion_port
             asyncio.run(
                 serve(
                     root,
                     web_dist,
                     port,
+                    companion_port=companion_port,
                     model_config=config,
                     policy=policy,
                     state_file=state_file,

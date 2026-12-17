@@ -27,19 +27,29 @@ flow in this slice; approvals remains false.
 
 ## Tool behavior
 
-`edit` and `edit_file` take exactly `path`, `old_text`, and `new_text` string
-fields. They replace one unique exact occurrence in an existing UTF-8 regular
-file. Missing or
-ambiguous matches (including overlapping occurrences) fail as tool observations.
-Empty old_text and identical replacements fail. Read the file and include enough
-context before editing. UTF-8 bytes and line endings outside the match remain
-unchanged; ordinary executable/permission bits are preserved.
+`edit` accepts a `path` and up to 16 replacements in an `edits` array. Each
+entry has `old_text` and `new_text`. All entries match against the original
+UTF-8 file, so their order is immaterial. Each `old_text` must match exactly
+once, and the matches must not overlap. The tool checks all replacements
+before committing the file in one atomic operation. Both `edit` and
+`edit_file` also accept the single-replacement form with top-level `path`,
+`old_text`, and `new_text`.
 
-`write` takes `path` and `content` and writes the entire UTF-8 file, creating
-it if needed. `create_file` accepts the same fields and requires a new file.
-The parent directory must already exist. Creation publishes a new file
-atomically and fails if another writer creates the destination during staging.
-New files use owner-only permissions.
+```json
+{"path":"config.txt","edits":[{"old_text":"port=3000","new_text":"port=8080"},{"old_text":"debug=true","new_text":"debug=false"}]}
+```
+
+Empty `old_text` and identical replacements fail. Read the file and include
+enough context before editing. UTF-8 bytes and line endings outside the
+matches remain unchanged. Ordinary permission bits are preserved.
+
+`write` takes `path` and `content` and writes the entire UTF-8 file. It creates
+missing parent directories and the file as needed. `create_file` accepts the
+same fields and requires a new file in an existing directory. Creation
+publishes a new file atomically and fails if another writer creates the
+destination during staging. New files and parent directories use owner-only
+permissions. Directories created during a `write` can remain if the operation
+is cancelled or fails before publishing the file.
 
 `patch` takes a `changes` array with up to 16 distinct paths. Each change has
 a `path` and an `operation`. Use `new_text` for `create`, both `old_text` and

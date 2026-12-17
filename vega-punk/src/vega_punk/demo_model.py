@@ -17,6 +17,28 @@ from vega_punk.domain import (
 )
 from vega_punk.effects import Gen, fn
 
+DEMO_QUESTION = "vega-demo-question"
+
+
+def _question_reply(request: ModelRequest) -> ModelReply:
+    for message in reversed(request.messages):
+        if isinstance(message, ToolResult) and message.name == "question":
+            if message.is_error:
+                return ModelReply(f"The test question failed: {message.content}")
+            return ModelReply(f"Test answer received: {message.content}")
+        if isinstance(message, UserMessage) and message.message_id.endswith(":user"):
+            # A previous test in this session has its own answer.
+            break
+    arguments: dict[str, str | list[str]] = {
+        "question": "What should Vega review first?",
+        "options": ["README", "Tests"],
+    }
+    return ModelReply(
+        content="I’ll ask a test question and wait for your reply.",
+        tool_calls=(ToolCall(uuid4().hex, "question", json.dumps(arguments)),),
+        finish_reason="tool_calls",
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class DemoModel:
@@ -29,7 +51,10 @@ class DemoModel:
     @fn
     def generate(self, request: ModelRequest) -> Gen[ModelReply, ModelError]:
         last = request.messages[-1]
-        if isinstance(last, ToolResult):
+        script = request.instructions.partition("\n")[0]
+        if script == DEMO_QUESTION:
+            reply = _question_reply(request)
+        elif isinstance(last, ToolResult):
             prefix = (
                 "The file could not be read."
                 if last.is_error
@@ -42,9 +67,7 @@ class DemoModel:
             assert isinstance(last, UserMessage)
             # The controller supplies this explicit demo-only instruction. A real
             # provider will interpret the user's prompt through its own adapter.
-            path = request.instructions.partition("\n")[0].removeprefix(
-                "vega-demo-file:"
-            )
+            path = script.removeprefix("vega-demo-file:")
             arguments: dict[str, str] = {"path": path}
             reply = ModelReply(
                 content="I’ll read the selected workspace file.",
