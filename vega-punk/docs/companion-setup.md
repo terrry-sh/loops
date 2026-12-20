@@ -39,36 +39,64 @@ its local port; use Serve rather than Funnel. The companion token is separate
 from the desktop token and rotates on Vega restart. Paste the new token after
 restarting the host.
 
-## 2. Build and connect the iPhone app
+## 2. Install and connect the iPhone app
 
-With Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an iPhone
-running iOS 17 or later:
+Install `just`, Xcode, and [XcodeGen](https://github.com/yonaskolb/XcodeGen). Add your
+Apple account to Xcode, then connect and trust an iPhone running iOS 17 or later
+and enable Developer Mode. From the repository root:
 
 ```sh
-xcodegen generate --spec vega-punk/ios/project.yml
-open vega-punk/ios/VegaCompanion.xcodeproj
+just ios-devices
+just install-ios IPHONE_UDID TEAM_ID
 ```
 
-Select your signing team and run **VegaCompanion** on the iPhone. Xcode fetches
-Garmin’s Connect IQ Mobile SDK. In Vega, enter the Serve address and companion
-token, tap **Connect**, then open a session. The host connection is stored in
-Keychain. You can answer questions here even without a watch.
+Use the physical iPhone’s UDID shown by `just ios-devices` and your Apple
+development team ID. Pass a third argument if you need your own bundle ID.
+The recipe regenerates the Xcode project, builds with automatic signing, and
+installs the app. Set `DEVELOPER_DIR` if Xcode is installed outside
+`/Applications/Xcode.app`. For an unsigned simulator install, use
+`just install-ios-simulator SIMULATOR_UDID`.
+
+In Vega on the iPhone, enter the Serve address and companion token, tap
+**Connect**, then open a session. The host connection is stored in Keychain.
+You can answer questions here even without a watch.
 
 ## 3. Install and pair the Garmin app
 
 Install the [Connect IQ SDK](https://developer.garmin.com/connect-iq/sdk/),
 download the **Forerunner 955 / Solar** device in SDK Manager, and create a
 [Connect IQ developer key](https://developer.garmin.com/connect-iq/connect-iq-basics/your-first-app/).
-Build from the Garmin project directory with `monkeyc` from the SDK:
+Set the active SDK in SDK Manager, or set `MONKEYC` to the compiler path.
+On macOS, install `libmtp` (`brew install libmtp`). Connect the 955 by USB in
+MTP mode and close Garmin Express or any other app using its MTP connection.
+Leave only the 955 connected as an MTP device during installation.
 
 ```sh
-cd vega-punk/garmin
-monkeyc -f monkey.jungle -d fr955 -y /path/to/developer_key.der -o Vega.prg
+just install-garmin /path/to/developer_key.der
 ```
 
-With the watch connected by USB, copy `Vega.prg` into `GARMIN/APPS` and eject
-the watch. Pair it with the iPhone in Garmin Connect, then tap **Pair a watch**
-in Vega and select the 955 in Garmin Connect’s device picker.
+If the watch is mounted as a filesystem, pass its existing `GARMIN/APPS`
+directory as the second argument. To build without connecting a watch, run
+`just garmin-build /path/to/developer_key.der`; it produces
+`vega-punk/garmin/build/Vega.prg`.
+
+Safely disconnect the watch after copying so it loads the app. Pair the watch
+with the iPhone in Garmin Connect, then tap **Pair a watch** in Vega and select
+the 955 in Garmin Connect’s device picker.
+
+### Install all three apps
+
+Once the desktop build tools, iPhone signing, and Garmin SDK are ready, connect
+both devices and run:
+
+```sh
+just install-all IPHONE_UDID TEAM_ID /path/to/developer_key.der
+```
+
+This installs the CLI, builds the web frontend, installs the signed iPhone app,
+and sideloads the Garmin app. The optional fourth argument selects a mounted
+Garmin Apps directory instead of MTP; the optional fifth sets a custom iOS
+bundle ID. Tailscale Serve and first-time Bluetooth pairing use the setup above.
 
 ## 4. Answer a question
 

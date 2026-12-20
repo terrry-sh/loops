@@ -20,23 +20,21 @@ The terminal frontend runs the agent in the same Python process. See the
 [Vega-punk guide](vega-punk/README.md#terminal-frontend) for shortcuts and session
 persistence.
 
-For the web frontend, also install Node.js 24 and pnpm 11, then run the following
-commands from the repository root.
+For the web frontend, also install `just`, Node.js 24, and pnpm 11, then run the
+following commands from the repository root.
 
 ```sh
-uv sync --locked --package vega-punk
-pnpm --dir vega-punk/web install --frozen-lockfile
-pnpm --dir vega-punk/web build
-uv run --locked --package vega-punk vega-punk serve --web-dist vega-punk/web/dist
+just install-desktop
+just serve
 ```
 
 Open the printed loopback URL and enter the access token. The default demo runs
 without provider credentials. Use `--root` to select a workspace. See the
 [Vega-punk guide](vega-punk/README.md) for live models and tool permissions.
 
-To install the CLI in its own environment, run `uv tool install ./vega-punk`
-from the repository root. After building the browser UI as above, run
-`vega-punk serve --web-dist vega-punk/web/dist`.
+`just install-desktop` also installs the `vega-punk` CLI with `uv tool`. For
+the CLI alone, use `just install-cli`. To install the desktop, iPhone, and
+Forerunner 955 apps together, see [`just install-all`](vega-punk/docs/companion-setup.md#install-all-three-apps).
 
 For Python-only use, skip the web build and run `uv sync --locked --package eppect`
 or `uv sync --locked --package vega-punk`. Both packages resolve from this
