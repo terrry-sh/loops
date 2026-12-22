@@ -69,6 +69,19 @@ definitions. Switch requests to inspect the conversation context and steering
 available at each step. The inspector also shows the estimated input budget and
 what compaction changed. In **History**, open the same inspector for an archived run.
 
+## Review and undo
+
+With edits enabled, open **Changes** on a finished run in the browser, or
+choose **Runs** or **History** and then **Changes** in the terminal. Review
+the diff previews, select a file or all checkpointed files, then confirm undo.
+Stop active runs and background jobs before restoring. A conflict means that
+the file needs manual review.
+
+Checkpoints cover the dedicated file tools and exclude shell commands. Saved
+sessions keep original and resulting file contents in the local SQLite database.
+See [run checkpoints](docs/workspace-edits.md#run-checkpoints) for storage and
+recovery limits.
+
 ## Models and tools
 
 Use `read` with optional line ranges, `ls` to list a directory, `glob` to find

@@ -15,7 +15,7 @@ from vega_punk import wire as w
 
 @dataclass(frozen=True)
 class SavedRunAction:
-    action: Literal["fork", "export"]
+    action: Literal["fork", "export", "changes"]
     session_id: str
     ordinal: int
 
@@ -30,11 +30,13 @@ class SessionActionsScreen(ModalScreen[SavedRunAction]):
     BINDINGS = [Binding("escape", "dismiss", "Close")]
     DEFAULT_CSS = """
     SessionActionsScreen { align: center middle; }
+    SessionActionsScreen Button { min-width: 10; }
     SessionActionsScreen > Vertical { width: 64; height: auto; padding: 1 2; border: round $primary; background: $panel; }
     """
 
-    def __init__(self, snapshot: w.Snapshot) -> None:
+    def __init__(self, snapshot: w.Snapshot, *, changes: bool = False) -> None:
         super().__init__()
+        self.changes = changes
         self.session_id = snapshot.session_id
         choices = [
             (f"Run {ordinal} · {run.status}", ordinal)
@@ -50,6 +52,8 @@ class SessionActionsScreen(ModalScreen[SavedRunAction]):
             yield Static("Saved runs")
             yield self.runs
             with Horizontal():
+                if self.changes:
+                    yield Button("Changes", id="changes-selected")
                 yield Button("Fork", id="fork-selected")
                 yield Button("Export", id="export-selected")
                 yield Button("Close", id="close-saved-runs")
@@ -57,7 +61,9 @@ class SessionActionsScreen(ModalScreen[SavedRunAction]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         ordinal = self.runs.value
-        if event.button.id in ("fork-selected", "export-selected") and isinstance(
+        if event.button.id == "changes-selected" and isinstance(ordinal, int):
+            self.dismiss(SavedRunAction("changes", self.session_id, ordinal))
+        elif event.button.id in ("fork-selected", "export-selected") and isinstance(
             ordinal, int
         ):
             self.dismiss(

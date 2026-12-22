@@ -23,6 +23,7 @@ from vega_punk.controller import (
 )
 from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.session_transfer import write_export
+from vega_punk.tui_changes import ChangesScreen
 from vega_punk.tui_inspection import RequestInspectorScreen
 from vega_punk.tui_session_actions import (
     ExportPathScreen,
@@ -158,6 +159,8 @@ class SessionHistoryScreen(ModalScreen[SavedRunAction]):
                 yield self.inspect
                 yield self.fork
                 yield self.export
+                if self.controller.checkpoints:
+                    yield Button("Changes", id="changes-archived")
                 yield Button("Close", id="close-history")
 
     async def on_mount(self) -> None:
@@ -209,6 +212,8 @@ class SessionHistoryScreen(ModalScreen[SavedRunAction]):
                     self.ordinal,
                 )
             )
+        elif event.button.id == "changes-archived" and self.run_id:
+            self.dismiss(SavedRunAction("changes", self.session_id, self.ordinal))
         elif event.button.id == "close-history":
             self.dismiss()
 
@@ -594,6 +599,38 @@ class TerminalApp(App[None]):
     async def _saved_run_action(self, action: SavedRunAction | None) -> None:
         if action is None:
             return
+        if action.action == "changes":
+            snapshot = self._snapshot
+            if snapshot is None or snapshot.session_id != action.session_id:
+                return
+            try:
+                if action.ordinal <= snapshot.archived_runs:
+                    page = await self.controller.history_page(
+                        w.SessionHistory(
+                            session_id=action.session_id, before=action.ordinal + 1
+                        )
+                    )
+                    if page.entry is None:
+                        return
+                    run = page.entry.run
+                else:
+                    run = snapshot.runs[action.ordinal - snapshot.archived_runs - 1]
+                review = await self.controller.changes(
+                    w.Changes(session_id=action.session_id, run_id=run.run_id)
+                )
+            except w.ProtocolError as error:
+                self.notify(error.message, severity="error")
+                return
+            await self.push_screen(
+                ChangesScreen(
+                    self.controller,
+                    action.session_id,
+                    run.run_id,
+                    snapshot.seq,
+                    review,
+                )
+            )
+            return
         if action.action == "fork":
             result = await self._apply(
                 w.ForkSession(
@@ -678,7 +715,11 @@ class TerminalApp(App[None]):
             case "saved-runs":
                 if self._snapshot is not None and not self._session_actions.disabled:
                     await self.push_screen(
-                        SessionActionsScreen(self._snapshot), self._saved_run_action
+                        SessionActionsScreen(
+                            self._snapshot,
+                            changes=self.controller.checkpoints is not None,
+                        ),
+                        self._saved_run_action,
                     )
             case "answer-question":
                 snapshot = self._snapshot

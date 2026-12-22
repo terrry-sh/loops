@@ -154,3 +154,27 @@ class CheckpointsTest(IsolatedAsyncioTestCase):
             with self.assertRaises(w.ProtocolError):
                 await controller.changes(undo)
             self.assertEqual((self.root / "other").read_text(), "end")
+
+    async def test_terminal_review_requires_confirmation(self):
+        from textual.widgets import Button
+
+        from vega_punk.tui import TerminalApp
+
+        async with open_workspace(self.root, policy=self.policy) as controller:
+            await self.run_edits(controller)
+            app = TerminalApp(controller)
+            async with app.run_test(size=(100, 32)) as pilot:
+                await pilot.pause()
+                await pilot.click("#saved-runs")
+                await pilot.pause()
+                await pilot.click("#changes-selected")
+                await pilot.pause()
+                undo = app.screen.query_one("#undo-files", Button)
+                await pilot.click(undo)
+                # Textual suppresses double clicks during the button animation.
+                await pilot.pause(undo.active_effect_duration + 0.05)
+                self.assertEqual(str(undo.label), "Confirm undo")
+                self.assertEqual((self.root / "source").read_text(), "end")
+                await pilot.click("#undo-files")
+                await pilot.pause()
+                self.assertEqual((self.root / "source").read_bytes(), b"start\r\n")

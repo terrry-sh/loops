@@ -92,6 +92,15 @@ import "../styles/app.css";
         <button type="submit" autofocus>Close</button>
       </form>
     </dialog>
+    <dialog id="changes-dialog" aria-labelledby="changes-heading">
+      <h2 id="changes-heading">Run changes</h2>
+      <p id="changes-note" role="status"></p>
+      <div id="changes-body"></div>
+      <form class="dialog-actions" method="dialog">
+        <button id="close-changes" type="submit" autofocus>Close</button>
+        <button id="undo-all" type="button" disabled>Undo all</button>
+      </form>
+    </dialog>
     <dialog id="request-dialog" aria-labelledby="request-heading">
       <h2 id="request-heading">Inspect request</h2>
       <p id="request-status" role="status"></p>

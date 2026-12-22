@@ -40,6 +40,7 @@ const inspector = new RequestInspector({
 let historyNavigation: {sessionId: string; last: number; ordinal: number} | null = null;
 let deleteTarget: {snapshot: Snapshot; instance: string} | null = null;
 let canDelete = false, canSteer = false, canInspect = false;
+let canReview = false;
 let canQueue = false, canFork = false, canExport = false;
 let model: ModelInfo | null = null;
 let api: Api | null = null, instance = "", current: Snapshot | null = null, sessions: Summary[] = [];
@@ -200,6 +201,12 @@ function renderTranscript(messages: HTMLDivElement, view: Snapshot | ArchivedRun
         ? view.archived_runs + view.runs.findIndex(run => run.run_id === message.run_id) + 1
         : view.ordinal;
       if (!("active_run_id" in view) || view.active_run_id !== message.run_id) {
+        if (canReview) {
+          const changes = item("button", "inspect-request", "Changes");
+          changes.type = "button";
+          changes.addEventListener("click", () => { void reviewChanges(sessionId, message.run_id); });
+          actions.append(changes);
+        }
         if (canFork) {
           const fork = item("button", "inspect-request", "Fork here");
           fork.type = "button";
@@ -259,6 +266,63 @@ function renderTranscript(messages: HTMLDivElement, view: Snapshot | ArchivedRun
       }
     }
   }
+}
+
+async function reviewChanges(sessionId: string, runId: string): Promise<void> {
+  if (!api || !current || current.session_id !== sessionId || !online) return;
+  const client = api, target = {session_id: sessionId, run_id: runId};
+  const version = {server_instance_id: instance, expected_seq: current.seq};
+  const modal = element("changes-dialog", HTMLDialogElement);
+  const files = element("changes-body", HTMLDivElement);
+  const note = element("changes-note", HTMLParagraphElement);
+  const undoAll = element("undo-all", HTMLButtonElement);
+  const close = element("close-changes", HTMLButtonElement);
+  const token = crypto.randomUUID();
+  modal.dataset.review = token;
+  modal.showModal();
+  close.focus();
+  async function load(path?: string | null): Promise<void> {
+    const undo = path !== undefined;
+    if (undo && !window.confirm("Restore " + (path === null ? "all checkpointed files" : JSON.stringify(path)) +
+        " to the state before this run’s edits? Files created by this run will be removed.")) return;
+    files.replaceChildren();
+    undoAll.disabled = true;
+    note.textContent = undo ? "Restoring…" : "Loading changes…";
+    try {
+      const response = undo
+        ? await client.rpc("run/undo", {...target, ...version, path})
+        : await client.rpc("run/changes", target);
+      if (!modal.open || modal.dataset.review !== token) return;
+      const entries = array(record(response).files).map(entry => {
+        const f = record(entry);
+        return {path: text(f.path), status: text(f.status), kind: text(f.kind), diff: text(f.diff)};
+      });
+      note.textContent = entries.length === 0 ? "No checkpointed edits for this run."
+        : (undo ? "Restore complete. " : "") + "Only edit tools are tracked. Shell changes are excluded.";
+      const conflicts = entries.some(f => f.status === "conflict");
+      if (conflicts) note.textContent += " Changed files are marked as conflicts and cannot be restored.";
+      undoAll.disabled = conflicts || !entries.some(f => f.status === "ready");
+      undoAll.onclick = () => { void load(null); };
+      for (const file of entries) {
+        const row = item("section", "change-row");
+        row.append(item("strong", "", file.path + " · " + file.kind + " · " + file.status));
+        if (file.status === "ready") {
+          const button = item("button", "inspect-request", "Undo file");
+          button.type = "button";
+          button.onclick = () => { void load(file.path); };
+          row.append(button);
+        }
+        row.append(item("pre", "file-diff", file.diff));
+        files.append(row);
+      }
+    } catch (error) {
+      if (modal.dataset.review === token) {
+        note.textContent = (error instanceof Error ? error.message : "Cannot read changes") +
+          " Close and reopen Changes to check the current state.";
+      }
+    }
+  }
+  await load();
 }
 
 async function forkSession(sessionId: string, through: number): Promise<void> {
@@ -445,6 +509,7 @@ async function connect(token: string): Promise<void> {
     canDelete = supportsSessionDelete(initialized);
     element("plan-option", HTMLLabelElement).hidden = !extensions.includes("vega.plan");
     canSteer = extensions.includes("vega.run_steer");
+    canReview = extensions.includes("vega.changes");
     canInspect = extensions.includes("vega.run_inspection");
     canQueue = extensions.includes("vega.follow_ups");
     canFork = extensions.includes("vega.session_fork");

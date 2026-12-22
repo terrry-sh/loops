@@ -893,3 +893,9 @@
 #plan-only { width: auto; vertical-align: middle; margin-right: 4px; }
 .checklist { border-left: 2px solid currentColor; padding-inline-start: 1rem; }
 .checklist .message-content { margin: .35rem 0; overflow-wrap: anywhere; }
+#changes-dialog { width: min(760px, calc(100vw - 24px)); }
+#changes-dialog button:disabled { opacity: 0.5; }
+#changes-body { max-height: 55vh; overflow: auto; }
+.change-row { border-top: 1px solid var(--line); padding: 12px 0; overflow-wrap: anywhere; }
+.change-row .inspect-request { width: auto; display: inline-block; margin-left: 12px; }
+.change-row pre { white-space: pre-wrap; font-size: 13px; }
