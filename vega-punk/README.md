@@ -33,6 +33,19 @@ Use **Queue next** or **Alt+Enter** to add a separate follow-up while the curren
 task is running. Follow-ups run in order after success. A stop, failure, or
 restart pauses unstarted follow-ups so you can resume or remove them.
 
+## Plans and checklists
+
+Select **Plan only** for a new task or queued follow-up. The backend gives that
+run file discovery, reads, questions, and a checklist. It withholds commands,
+file changes and network tools even if the model requests them directly.
+Steering keeps the current run's mode. Previously started jobs can still run.
+
+Live models can use `update_plan` to replace the session checklist with up to
+20 steps. Both frontends show progress, including in saved history. To edit
+a proposed plan before implementation, use **Draft implementation task** in
+the browser or **Ctrl+P** in the terminal. Review the draft and send it to
+start a normal task. The scripted demo only exercises its fixed read or question.
+
 ## Project context and saved sessions
 
 Place an `AGENTS.md` in the selected workspace root. Vega-punk reads the file

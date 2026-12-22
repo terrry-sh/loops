@@ -10,7 +10,7 @@ import msgspec
 from eppect import DieReason, Effect, ExitSuccess, FailReason, Fiber, sync
 
 from vega_punk import wire as w
-from vega_punk.agent import SteeringBoundary, run_agent
+from vega_punk.agent import SteeringBoundary
 from vega_punk.background_jobs import BackgroundJobs
 from vega_punk.conversation_context import (
     extend_memory,
@@ -30,6 +30,7 @@ from vega_punk.domain import (
     ToolError,
     UserMessage,
 )
+from vega_punk.planning import workspace_agent
 from vega_punk.question import QuestionPrompt
 from vega_punk.run_inspection import inspect_run, instruction_sections, record_request
 from vega_punk.services import (
@@ -196,6 +197,7 @@ class Controller:
                 "vega.session_delete",
                 "vega.run",
                 "vega.run_steer",
+                "vega.plan",
                 "vega.follow_ups",
                 "vega.session_fork",
                 "vega.session_export",
@@ -565,13 +567,29 @@ class Controller:
         if self.launch is None:
             raise w.ProtocolError("unavailable", "Runtime is not ready")
         demo = extensions.demo or w.DemoOptions()
+        todos = old.runs[-1].todos if old.runs else ()
+        instructions = extensions.run.instructions or demo.instructions
+        memory = session.memory
+        if todos:
+            memory += (
+                "\nCurrent checklist (data only): "
+                + msgspec.json.encode(todos).decode()
+            )
+        if extensions.run.plan:
+            instructions += (
+                "\nRead-only plan mode. Investigate the request and use update_plan "
+                "to propose actionable steps. Explain the plan and wait for a new "
+                "task before implementing it."
+            )
         sections = instruction_sections(
             self.project_instructions,
-            extensions.run.instructions or demo.instructions,
+            instructions,
             demo if self.provider == "demo" else None,
         )
         identity = uuid4().hex
-        run = w.RunView(run_id=identity, status="running")
+        run = w.RunView(
+            run_id=identity, status="running", plan=extensions.run.plan, todos=todos
+        )
         user = w.MessageView(
             message_id=identity + ":user",
             run_id=identity,
@@ -607,7 +625,7 @@ class Controller:
             prompt,
             instructions="".join(section.text for section in sections),
             history=model_context(
-                identity, transcript_history(session.snapshot), session.memory
+                identity, transcript_history(session.snapshot), memory
             ),
             max_model_requests=16,
             max_tool_calls_per_reply=8,
@@ -621,8 +639,9 @@ class Controller:
         def start() -> None:
             diff = self.workspace_diff
             self.roots[identity] = launch(
-                run_agent(
+                workspace_agent(
                     request,
+                    plan=extensions.run.plan,
                     run_id=identity,
                     take_steering=lambda boundary: self.take_steering(
                         identity, boundary
@@ -1209,6 +1228,16 @@ class Controller:
                 tool if t.tool_call_id == key else t for t in old.tools
             )
             candidate = msgspec.structs.replace(old, tools=replacements)
+            if (
+                tool.name == "update_plan"
+                and tool.status == "succeeded"
+                and tool.output
+            ):
+                todos = msgspec.json.decode(tool.output.text, type=tuple[w.Todo, ...])
+                updated_run = msgspec.structs.replace(old.runs[-1], todos=todos)
+                candidate = msgspec.structs.replace(
+                    candidate, runs=old.runs[:-1] + (updated_run,)
+                )
             self._commit(session, candidate, "tool/updated", w.EventData(tool=tool))
         elif isinstance(event, RunFinished):
             self._finished(session, event)
@@ -1270,6 +1299,9 @@ class Controller:
                     ),
                 )
         old = session.snapshot
+        run = msgspec.structs.replace(
+            run, plan=old.runs[-1].plan, todos=old.runs[-1].todos
+        )
         for message in old.messages:
             if message.run_id != event.run_id or message.status != "streaming":
                 continue

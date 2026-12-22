@@ -1,6 +1,6 @@
 export type RunStatus = "running" | "cancelling" | "completed" | "cancelled" | "failed";
 export interface Usage { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number }
-export interface Run { run_id: string; status: RunStatus; stop_reason: string | null; error: string | null; usage: Usage | null }
+export interface Run { plan: boolean; todos: {text: string; status: string}[]; run_id: string; status: RunStatus; stop_reason: string | null; error: string | null; usage: Usage | null }
 export type Part = { type: "text"; part_id: string; text: string } | { type: "tool_call"; part_id: string; tool_call_id: string };
 export type MessageStatus = "streaming" | "complete" | "interrupted" | "failed";
 export interface Message { status: MessageStatus; message_id: string; run_id: string; role: "user" | "assistant"; parts: Part[] }
@@ -41,7 +41,11 @@ function run(value: unknown): Run {
   const v = record(value);
   const status = text(v.status);
   if (!["running", "cancelling", "completed", "cancelled", "failed"].includes(status)) throw new Error("Unsupported run state");
-  return {run_id: text(v.run_id), status: status as RunStatus, stop_reason: nullableText(v.stop_reason), error: failure(v.error), usage: usage(v.usage)};
+  const todos = array(v.todos ?? []).map(value => {
+    const todo = record(value);
+    return {text: text(todo.text), status: text(todo.status)};
+  });
+  return {plan: v.plan === true, todos, run_id: text(v.run_id), status: status as RunStatus, stop_reason: nullableText(v.stop_reason), error: failure(v.error), usage: usage(v.usage)};
 }
 function message(value: unknown): Message {
   const v = record(value), role = text(v.role);

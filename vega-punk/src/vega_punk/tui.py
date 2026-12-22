@@ -12,7 +12,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Select, Static, TextArea
+from textual.widgets import Button, Checkbox, Footer, Select, Static, TextArea
 
 from vega_punk import wire as w
 from vega_punk.controller import (
@@ -85,6 +85,16 @@ def transcript(snapshot: w.Snapshot | w.ArchivedRun | None) -> Text:
             )
             body.append(f"Steering · {status}\n", style="bold cyan")
             body.append(item.text.translate(_TERMINAL_CONTROLS) + "\n\n")
+        if run.plan or run.todos:
+            body.append(
+                "Read-only plan\n" if run.plan else "Checklist\n", style="bold cyan"
+            )
+            for todo in run.todos:
+                mark = {"pending": "○", "in_progress": "◉", "completed": "✓"}[
+                    todo.status
+                ]
+                body.append(f"{mark} {_single_line(todo.text)}\n")
+            body.append("\n")
         if run.error is not None:
             body.append(
                 run.error.message.translate(_TERMINAL_CONTROLS) + "\n\n",
@@ -215,6 +225,7 @@ class TerminalApp(App[None]):
     BINDINGS = [
         Binding("ctrl+s", "send", "Send"),
         Binding("alt+enter", "queue_follow_up", "Queue next"),
+        Binding("ctrl+p", "draft_plan", "Draft plan task"),
         Binding("ctrl+n", "new_session", "New session"),
         Binding("escape", "cancel_run", "Cancel run"),
         Binding("ctrl+q", "quit", "Quit"),
@@ -274,6 +285,7 @@ class TerminalApp(App[None]):
         self._body = Static(transcript(None))
         self._transcript = VerticalScroll(self._body, id="transcript")
         self._status = Static(id="status", markup=False)
+        self._plan = Checkbox("Plan only", id="plan-only")
         self._prompt = Prompt(placeholder="Write a prompt", id="prompt")
         self._send = Button("Send", id="send", variant="primary")
         self._queue = Button("Queue next", id="queue-follow-up")
@@ -326,6 +338,7 @@ class TerminalApp(App[None]):
         yield self._question_panel
         with Horizontal():
             yield self._prompt
+            yield self._plan
             yield self._send
             yield self._queue
         yield Footer()
@@ -400,6 +413,8 @@ class TerminalApp(App[None]):
         self._session_actions.disabled = (
             storage_failed or snapshot is None or (len(snapshot.runs) <= int(active))
         )
+        self._plan.display = question is None
+        self._plan.tooltip = "Use read-only tools for the next task or queued follow-up"
         self._queue.display = bool(active and question is None)
         self._queue.disabled = (
             storage_failed
@@ -429,7 +444,9 @@ class TerminalApp(App[None]):
         elif question is not None:
             status = "Waiting for your answer"
         elif snapshot.runs:
-            status = snapshot.runs[-1].status.capitalize()
+            status = (
+                "Read-only plan · " if snapshot.runs[-1].plan else ""
+            ) + snapshot.runs[-1].status.capitalize()
         else:
             status = "Ready"
         if status != self._status.content:
@@ -458,6 +475,28 @@ class TerminalApp(App[None]):
             self._prompt.focus()
         self._show(await self.controller.snapshots())
 
+    def action_draft_plan(self) -> None:
+        snapshot = self._snapshot
+        if (
+            not snapshot
+            or snapshot.active_run_id
+            or not snapshot.runs
+            or not snapshot.runs[-1].todos
+        ):
+            self.notify("Open an idle session with a checklist first.")
+            return
+        if self._prompt.text.strip():
+            self.notify("Clear your current draft before loading a plan.")
+            return
+        self._prompt.load_text(
+            "Implement this plan:\n"
+            + "\n".join(
+                "- " + _single_line(todo.text) for todo in snapshot.runs[-1].todos
+            )
+        )
+        self._plan.value = False
+        self._prompt.focus()
+
     async def action_send(self) -> None:
         snapshot = self._snapshot
         if snapshot is not None and snapshot.question is not None:
@@ -472,6 +511,7 @@ class TerminalApp(App[None]):
                 mutation_id=uuid4().hex,
                 session_id=snapshot.session_id,
                 expected_seq=snapshot.seq,
+                extensions=w.Extensions(run=w.RunOptions(plan=self._plan.value)),
                 input=(w.TextInput(text=prompt),),
             )
         else:
@@ -524,6 +564,7 @@ class TerminalApp(App[None]):
                 session_id=snapshot.session_id,
                 run_id=snapshot.active_run_id,
                 action="add",
+                extensions=w.Extensions(run=w.RunOptions(plan=self._plan.value)),
                 input=(w.TextInput(text=prompt),),
             )
         )

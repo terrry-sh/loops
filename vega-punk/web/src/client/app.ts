@@ -13,6 +13,7 @@ function element<T extends HTMLElement>(id: string, kind: {new(): T}): T {
   return value;
 }
 const prompt = element("prompt", HTMLTextAreaElement), send = element("send", HTMLButtonElement);
+const planOnly = element("plan-only", HTMLInputElement);
 const sendLabel = element("send-label", HTMLSpanElement);
 const queueButton = element("queue-follow-up", HTMLButtonElement);
 const resumeQueue = element("resume-follow-ups", HTMLButtonElement);
@@ -59,6 +60,7 @@ function connection(connected: boolean, label: string): void {
   element("connection-dot", HTMLSpanElement).classList.toggle("offline", !connected);
   controls();
 }
+planOnly.addEventListener("change", controls);
 function controls(): void {
   const active = current?.active_run_id !== null && current !== null;
   const question = current?.question ?? null;
@@ -70,7 +72,7 @@ function controls(): void {
   prompt.hidden = send.hidden = question !== null;
   queueButton.hidden = !canQueue || !active || question !== null;
   queueButton.disabled = !online || submitting || current?.runs.at(-1)?.status !== "running";
-  sendLabel.textContent = active && canSteer ? "Steer" : "Run task";
+  sendLabel.textContent = active && canSteer ? "Steer" : planOnly.checked ? "Make plan" : "Run task";
   prompt.placeholder = active && canSteer ? "Guide the current run…" : "Give Vega-punk a task…";
   newSession.disabled = !online || submitting;
   removeSession.hidden = !canDelete;
@@ -223,6 +225,30 @@ function renderTranscript(messages: HTMLDivElement, view: Snapshot | ArchivedRun
     }
     messages.append(article);
     if (view.messages[index + 1]?.run_id !== message.run_id) {
+      const run = "runs" in view ? view.runs.find(r => r.run_id === message.run_id) : view.run;
+      if (run && (run.plan || run.todos.length)) {
+        const card = item("article", "message checklist");
+        card.append(item("strong", "", run.plan ? "Read-only plan" : "Checklist"));
+        for (const todo of run.todos) {
+          const marker = todo.status === "completed" ? "✓" : todo.status === "in_progress" ? "◉" : "○";
+          const row = item("div", "message-content", marker + " " + todo.text);
+          row.title = todo.status.replace("_", " ");
+          card.append(row);
+        }
+        if (run.plan && run.todos.length && "runs" in view && !view.active_run_id) {
+          const edit = item("button", "inspect-request", "Draft implementation task");
+          edit.type = "button";
+          edit.addEventListener("click", () => {
+            if (prompt.value.trim()) { notice("Clear your current draft before loading a plan."); return; }
+            prompt.value = "Implement this plan:\n" + run.todos.map(t => "- " + t.text).join("\n");
+            planOnly.checked = false;
+            controls();
+            prompt.focus();
+          });
+          card.append(edit);
+        }
+        messages.append(card);
+      }
       for (const steer of view.steering.filter(item => item.run_id === message.run_id)) {
         const card = item("article", "message user");
         const steerLabel = item("div", "message-label");
@@ -417,6 +443,7 @@ async function connect(token: string): Promise<void> {
     const storage = storageInfo(initialized);
     element("session-storage-note", HTMLDivElement).textContent = storage.note;
     canDelete = supportsSessionDelete(initialized);
+    element("plan-option", HTMLLabelElement).hidden = !extensions.includes("vega.plan");
     canSteer = extensions.includes("vega.run_steer");
     canInspect = extensions.includes("vega.run_inspection");
     canQueue = extensions.includes("vega.follow_ups");
@@ -515,7 +542,7 @@ form.addEventListener("submit", event => {
   const extensions = demoQuestion
     ? {"vega.demo": {ask_question: true}}
     : runExtensions(model, element("instructions", HTMLInputElement).value,
-      element("file-path", HTMLInputElement).value);
+      element("file-path", HTMLInputElement).value, planOnly.checked);
   const submission = queued
     ? activeApi.rpc("session/follow_ups", {...common, action: "add", run_id: before.active_run_id, extensions})
     : before.active_run_id === null

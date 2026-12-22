@@ -60,6 +60,7 @@ import "../styles/app.css";
           <form id="prompt-form">
             <label for="prompt" class="sr-only">Task for Vega-punk</label>
             <textarea id="prompt" name="prompt" placeholder="Give Vega-punk a task…" rows="2" maxlength="8000" required disabled></textarea>
+            <label id="plan-option" hidden><input type="checkbox" id="plan-only" /> Plan only · read-only tools for the next task</label>
             <details class="task-context"><summary>Task context <span>optional</span></summary><div class="context-fields"><label id="file-context">File to inspect<input id="file-path" value="README.md" maxlength="256" spellcheck="false" /></label><label>Instructions<input id="instructions" placeholder="e.g. Keep the answer concise" maxlength="2000" /></label></div></details>
             <div class="composer-bottom"><div class="model-label"><span class="model-icon">✦</span><span id="model-name">Connecting…</span><span id="demo-badge" class="demo-badge" hidden>DEMO</span><span id="workspace-policy">Read-only workspace tools</span></div><div class="composer-actions"><span class="keyboard-hint">⌘ / Ctrl ↵ to send</span><button id="cancel-run" type="button" class="cancel-button" hidden>■ Stop</button><button id="queue-follow-up" type="submit" class="cancel-button" title="Queue this prompt after the current run" hidden>Queue next</button><button id="send" type="submit" disabled><span id="send-label">Run task</span> <span aria-hidden="true">↑</span></button></div></div>
           </form>

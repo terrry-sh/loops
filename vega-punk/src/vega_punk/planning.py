@@ -1,0 +1,74 @@
+"""Per-run capabilities and validated session checklists."""
+
+from dataclasses import replace
+from typing import Annotated
+
+import msgspec
+from eppect import Effect, fail, provide_service, succeed
+
+from vega_punk import wire as w
+from vega_punk.agent import TakeSteering, run_agent
+from vega_punk.domain import RunError, RunRequest, RunResult, ToolDefinition, ToolError
+from vega_punk.effects import Gen, fn
+from vega_punk.services import AgentRequirements, ToolsKey
+from vega_punk.tools import ToolRegistry
+
+
+class _Plan(w.Record, frozen=True, kw_only=True):
+    todos: Annotated[tuple[w.Todo, ...], msgspec.Meta(max_length=20)]
+
+
+class UpdatePlan:
+    definition = ToolDefinition(
+        "update_plan",
+        "Replace the session checklist. Keep at most one step in progress. Send [] to clear.",
+        '{"type":"object","properties":{"todos":{"type":"array","maxItems":20,'
+        '"items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":200},'
+        '"status":{"type":"string","enum":["pending","in_progress","completed"]}},'
+        '"required":["text","status"],"additionalProperties":false}}},'
+        '"required":["todos"],"additionalProperties":false}',
+    )
+
+    def execute(self, arguments_json: str) -> Effect[str, ToolError]:
+        try:
+            raw = arguments_json.encode()
+            if len(raw) > 8192:
+                raise ValueError("Checklist exceeds 8192 bytes")
+            w.validate_json(raw)
+            items = msgspec.json.decode(raw, type=_Plan).todos
+            if any(not item.text.strip() for item in items):
+                raise ValueError("Steps must be nonempty")
+            if sum(item.status == "in_progress" for item in items) > 1:
+                raise ValueError("Only one step can be in progress")
+            return succeed(msgspec.json.encode(items).decode())
+        except (ValueError, RecursionError) as error:
+            return fail(ToolError(f"Invalid checklist: {error}"))
+
+
+@fn
+def workspace_agent(
+    request: RunRequest,
+    *,
+    plan: bool,
+    run_id: str,
+    take_steering: TakeSteering,
+    prepare: Effect[None] | None,
+) -> Gen[RunResult, RunError, AgentRequirements]:
+    registry = yield from ToolsKey.read()
+    if not isinstance(registry, ToolRegistry):
+        raise TypeError("Workspace runs require a tool registry")
+    if plan:
+        allowed = registry.parallel_reads | {"question"}
+        registry = replace(
+            registry,
+            tools=tuple(t for t in registry.tools if t.definition.name in allowed),
+            extra_tools=(),
+        )
+    registry = replace(registry, tools=(*registry.tools, UpdatePlan()))
+    effect = run_agent(
+        request, run_id=run_id, take_steering=take_steering, prepare=prepare
+    )
+    scoped: Effect[RunResult, RunError, AgentRequirements] = provide_service(
+        ToolsKey, registry
+    )(effect)
+    return (yield from scoped)

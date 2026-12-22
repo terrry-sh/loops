@@ -108,6 +108,7 @@ class DemoOptions(Record, frozen=True, kw_only=True):
 
 
 class RunOptions(Record, frozen=True, kw_only=True):
+    plan: bool = False
     instructions: Annotated[str, msgspec.Meta(max_length=2000)] = ""
 
 
@@ -172,7 +173,14 @@ class UsageView(Record, frozen=True, kw_only=True):
     cache_read_input_tokens: Seq
 
 
+class Todo(Record, frozen=True, kw_only=True):
+    text: Annotated[str, msgspec.Meta(min_length=1, max_length=200)]
+    status: Literal["pending", "in_progress", "completed"]
+
+
 class RunView(Record, frozen=True, kw_only=True):
+    plan: bool = False
+    todos: tuple[Todo, ...] = ()
     run_id: str
     status: Literal["running", "cancelling", "completed", "cancelled", "failed"]
     stop_reason: str | None = None

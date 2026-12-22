@@ -24,8 +24,9 @@ export function modelInfo(value: unknown): ModelInfo {
     allowEdits: edits, allowCommands: policy === "host_commands",
   };
 }
-export function runExtensions(info: ModelInfo, instructions: string, readPath: string): object {
+export function runExtensions(info: ModelInfo, instructions: string, readPath: string, plan: boolean): object {
+  const options = plan ? {instructions, plan} : {instructions};
   return info.demo
-    ? {"vega.run": {instructions}, "vega.demo": {read_path: readPath}}
-    : {"vega.run": {instructions}};
+    ? {"vega.run": options, "vega.demo": {read_path: readPath}}
+    : {"vega.run": options};
 }
