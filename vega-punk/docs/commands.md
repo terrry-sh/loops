@@ -69,7 +69,13 @@ to a positive number of seconds up to 86400. A job can request a shorter
 ```
 
 Pass the job ID to `bash_job` for `status`, `output`, `wait`, or `stop`.
-`list` shows the current session's jobs. `wait` returns after at most 10 seconds
+`list` shows the current session's jobs. Use `notify` with a job ID to keep
+working while the job runs. An already finished job returns its status
+immediately. Otherwise, the backend delivers the exit status once at the
+next model boundary after completion. If the model finishes its turn first,
+the run waits without polling or spending model requests. Steering can wake
+it early. The run request budget still applies. Watches end with the run.
+The exit notification excludes stdout and stderr. Use `output` to read them. `wait` returns after at most 10 seconds
 and includes recent output. `stop` waits for process cleanup. The backend
 keeps the latest 8 KiB of each output stream and reports whether earlier output
 was dropped. It allows up to four active jobs and retains up to 32 job records.
@@ -78,7 +84,8 @@ was dropped. It allows up to four active jobs and retains up to 32 job records.
 stdout or stderr. It checks retained output and then watches new output for
 the duration of the call. The result's `event` is `match`, `exit`, or `timeout`.
 A timeout leaves the job running. Pass `wait_seconds` to set a deadline up to
-10 seconds. It defaults to five seconds.
+10 seconds. It defaults to five seconds. Pass `null` to suspend until a
+match or process exit, subject to the job's own deadline.
 
 ```json
 {"job_id":"JOB_ID","contains":"Listening on","wait_seconds":10}

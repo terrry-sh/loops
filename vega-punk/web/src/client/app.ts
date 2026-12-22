@@ -186,7 +186,7 @@ function renderTranscript(messages: HTMLDivElement, view: Snapshot | ArchivedRun
     const article = item("article", "message " + message.role);
     const label = item("div", "message-label");
     label.append(item("span", "avatar", message.role === "user" ? "Y" : "✦"),
-      item("span", "", message.role === "user" ? "You" : "Vega-punk"));
+      item("span", "", message.message_id.includes(":job:") ? "Background job" : message.role === "user" ? "You" : "Vega-punk"));
     if (message.status !== "complete") label.append(item("span", "message-state", message.status));
     if (view.messages[index - 1]?.run_id !== message.run_id) {
       const actions = item("div", "run-actions");

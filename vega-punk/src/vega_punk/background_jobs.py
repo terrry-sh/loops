@@ -63,7 +63,7 @@ class _TailCapture(_Capture):
 
 
 class JobRequest(w.Record, frozen=True, kw_only=True):
-    action: Literal["list", "status", "output", "wait", "stop"]
+    action: Literal["list", "status", "output", "wait", "stop", "notify"]
     job_id: w.Id | None = None
     wait_seconds: Annotated[float, msgspec.Meta(gt=0, le=10)] | None = None
 
@@ -71,7 +71,7 @@ class JobRequest(w.Record, frozen=True, kw_only=True):
 class MonitorRequest(w.Record, frozen=True, kw_only=True):
     job_id: w.Id
     contains: Annotated[str, msgspec.Meta(min_length=1, max_length=256)] | None = None
-    wait_seconds: Annotated[float, msgspec.Meta(gt=0, le=10)] = 5
+    wait_seconds: Annotated[float, msgspec.Meta(gt=0, le=10)] | None = 5
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,8 @@ class BackgroundJobs:
         self.timeout_seconds = timeout_seconds
         self._jobs: dict[str, _Job] = {}
         self._closed = False
+        self._notifications: dict[str, dict[str, _Job]] = {}
+        self._wake: dict[str, asyncio.Event] = {}
 
     def start(
         self, run_id: str, runner: RunCommand, arguments: CommandArguments
@@ -162,7 +164,11 @@ class BackgroundJobs:
         job = self._job(session_id, request.job_id or "")
         if isinstance(job, ToolError):
             return job
-        if request.action == "stop":
+        if request.action == "notify":
+            if not job.task.done():
+                self._notifications.setdefault(run_id, {})[job.job_id] = job
+                return f"Watching job {job.job_id}. Continue working or end your turn to wait for exit."
+        elif request.action == "stop":
             job.stop.set()
             await join_owned(job.task)
         elif request.action == "wait":
@@ -217,6 +223,50 @@ class BackgroundJobs:
                 wake.cancel()
                 await asyncio.gather(wake, return_exceptions=True)
 
+    async def wait_for_exit(self, run_id: str) -> None:
+        jobs = self._notifications.get(run_id)
+        if not jobs:
+            return
+        signal = self._wake[run_id] = asyncio.Event()
+        wake = asyncio.create_task(signal.wait())
+        try:
+            await asyncio.wait(
+                (wake, *(job.task for job in jobs.values())),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            self._wake.pop(run_id, None)
+            wake.cancel()
+            await asyncio.gather(wake, return_exceptions=True)
+
+    def wake(self, run_id: str) -> None:
+        signal = self._wake.get(run_id)
+        if signal is not None:
+            signal.set()
+
+    def ready(self, run_id: str) -> tuple[w.SteeringView, ...]:
+        return tuple(
+            w.SteeringView(
+                message_id=run_id + ":job:" + job.job_id,
+                run_id=run_id,
+                text="Background job finished. "
+                + msgspec.json.encode(job.snapshot()).decode(),
+            )
+            for job in self._notifications.get(run_id, {}).values()
+            if job.task.done()
+        )
+
+    def acknowledge(self, run_id: str, messages: tuple[w.SteeringView, ...]) -> None:
+        jobs = self._notifications.get(run_id)
+        if jobs:
+            for item in messages:
+                if ":job:" in item.message_id:
+                    jobs.pop(item.message_id.split(":job:")[1], None)
+
+    def finish_run(self, run_id: str) -> None:
+        self._notifications.pop(run_id, None)
+        self.wake(run_id)
+
     def stop_run(self, run_id: str) -> None:
         for job in self._jobs.values():
             if job.run_id == run_id:
@@ -266,8 +316,10 @@ class BashJob:
             "bash_job",
             "Manage jobs started with bash background=true in this session. "
             "Use list without a job_id, or status, output (recent stdout and stderr), "
-            "wait (up to 10 seconds), or stop with a job_id. Jobs survive across turns while the backend is open.",
-            '{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","wait","stop"]},'
+            "wait (up to 10 seconds), stop or notify with a job_id. Use notify for long tasks. "
+            "Continue other work and get exit status on the next request after completion. "
+            "If you end your turn, the run waits for the job without polling.",
+            '{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","wait","stop","notify"]},'
             '"job_id":{"type":"string"},"wait_seconds":{"type":"number","exclusiveMinimum":0,"maximum":10}},'
             '"required":["action"],"additionalProperties":false}',
         )
@@ -308,10 +360,10 @@ class Monitor:
             "monitor",
             "Watch an existing background Bash job in this session for exit or for an optional "
             "literal substring on stdout or stderr. Checks retained output and new output. "
-            "Returns on match, job exit, or after wait_seconds (default 5, maximum 10).",
+            "Returns on match, exit or timeout (default 5s, maximum 10s). Set wait_seconds to null to suspend until match or exit.",
             '{"type":"object","properties":{"job_id":{"type":"string"},'
             '"contains":{"type":"string","minLength":1,"maxLength":256},'
-            '"wait_seconds":{"type":"number","exclusiveMinimum":0,"maximum":10}},'
+            '"wait_seconds":{"type":["number","null"],"exclusiveMinimum":0,"maximum":10}},'
             '"required":["job_id"],"additionalProperties":false}',
         )
 

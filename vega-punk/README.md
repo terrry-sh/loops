@@ -75,7 +75,8 @@ Use `read` with optional line ranges, `ls` to list a directory, `glob` to find
 paths by pattern, and `grep` to search file contents. On POSIX, the CLI also
 enables `edit`, `write`, `patch`, `bash`, and `run_command` by default. Bash
 can start a background job for a build, test suite, or server. Use `bash_job`
-to inspect or stop a job, and `monitor` to wait for particular output or exit. Use
+to inspect or stop a job or request an exit notification with `notify`.
+Use `monitor` with `wait_seconds: null` to wait for output or exit without polling. Use
 `--no-commands` and `--no-edits` to control these capabilities.
 [Workspace edits](docs/workspace-edits.md) · [Command execution](docs/commands.md)
 

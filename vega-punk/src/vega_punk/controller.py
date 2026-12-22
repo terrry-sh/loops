@@ -7,7 +7,15 @@ from typing import Literal, Never
 from uuid import uuid4
 
 import msgspec
-from eppect import DieReason, Effect, ExitSuccess, FailReason, Fiber, sync
+from eppect import (
+    DieReason,
+    Effect,
+    ExitSuccess,
+    FailReason,
+    Fiber,
+    from_awaitable,
+    sync,
+)
 
 from vega_punk import wire as w
 from vega_punk.agent import SteeringBoundary
@@ -645,9 +653,7 @@ class Controller:
                     plan=extensions.run.plan,
                     allow_explore=self.allow_explore,
                     run_id=identity,
-                    take_steering=lambda boundary: self.take_steering(
-                        identity, boundary
-                    ),
+                    take_steering=lambda boundary: self._boundary(identity, boundary),
                     prepare=diff.prepare(identity) if diff is not None else None,
                 )
             )
@@ -752,11 +758,29 @@ class Controller:
             "run/updated",
             w.EventData(run=old.runs[-1], mutation_id=params.mutation_id),
         )
+        jobs = self.background_jobs
+        if jobs is not None:
+            self._schedule(lambda: jobs.wake(params.run_id))
         return w.Steered(
             run_id=params.run_id,
             message_id=message.message_id,
             seq=session.snapshot.seq,
         )
+
+    def _boundary(
+        self, run_id: str, boundary: SteeringBoundary
+    ) -> Effect[tuple[UserMessage, ...]]:
+        jobs = self.background_jobs
+        poll = self.take_steering(run_id, boundary)
+        if jobs is None or boundary != "end_turn":
+            return poll
+
+        async def wait() -> None:
+            # Never hold the durable controller's transaction lock while sleeping.
+            if not self._pending_steering(run_id):
+                await jobs.wait_for_exit(run_id)
+
+        return from_awaitable(wait).and_then(poll)
 
     def take_steering(
         self, run_id: str, boundary: SteeringBoundary
@@ -767,7 +791,9 @@ class Controller:
         session = self.sessions[self.run_sessions[run_id]]
         if not self.accepting or not session.steering_open:
             return ()
-        return tuple(
+        jobs = self.background_jobs
+        ready = jobs.ready(run_id) if jobs is not None else ()
+        return ready + tuple(
             item for item in session.snapshot.steering if item.status == "pending"
         )
 
@@ -804,6 +830,9 @@ class Controller:
             "run/updated",
             w.EventData(run=old.runs[-1]),
         )
+        jobs = self.background_jobs
+        if jobs is not None:
+            self._schedule(lambda: jobs.acknowledge(run_id, pending))
         return tuple(UserMessage(item.message_id, item.text) for item in pending)
 
     async def ask_question(
@@ -1362,6 +1391,9 @@ class Controller:
         self.run_sessions.pop(event.run_id, None)
         session.steering_open = False
         session.active_trace = None
+        jobs = self.background_jobs
+        if jobs is not None:
+            self._schedule(lambda: jobs.finish_run(event.run_id))
         diff = self.workspace_diff
         if diff is not None:
             self._schedule(lambda: diff.finish(event.run_id))

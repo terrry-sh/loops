@@ -59,7 +59,7 @@ class BackgroundJobsTest(IsolatedAsyncioTestCase):
                             break
                         await asyncio.sleep(0.005)
                 watch = asyncio.create_task(
-                    call("monitor", job_id=job_id, contains="READY")
+                    call("monitor", job_id=job_id, contains="READY", wait_seconds=None)
                 )
                 (root / "release").touch()
                 found = json.loads((await watch).content)
@@ -331,3 +331,92 @@ class BackgroundJobsTest(IsolatedAsyncioTestCase):
                 os.kill(pid, 0)
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+
+    async def test_exit_notifies_after_other_work_and_a_suspended_turn(self):
+        requests = []
+        parked = asyncio.Event()
+
+        class Model:
+            def generate(self, request):
+                last = request.messages[-1]
+                requests.append(last)
+                if len(requests) == 1:
+                    call = ToolCall(
+                        "launch",
+                        "bash",
+                        json.dumps(
+                            {
+                                "background": True,
+                                "command": "while [ ! -f release ]; do sleep 0.02; done; exit 7",
+                            }
+                        ),
+                    )
+                elif len(requests) == 2:
+                    job_id = json.loads(last.content)["job_id"]
+                    call = ToolCall(
+                        "watch",
+                        "bash_job",
+                        json.dumps({"action": "notify", "job_id": job_id}),
+                    )
+                elif len(requests) == 3:
+                    call = ToolCall("read", "ls", "{}")
+                else:
+                    parked.set()
+                    return succeed(ModelReply("done"))
+                return succeed(
+                    ModelReply(tool_calls=(call,), finish_reason="tool_calls")
+                )
+
+        with (
+            TemporaryDirectory() as directory,
+            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+        ):
+            root = Path(directory)
+            async with (
+                asyncio.timeout(6),
+                open_workspace(
+                    root,
+                    policy=WorkspacePolicy(allow_commands=True),
+                    state_file=root / "state.sqlite",
+                ) as controller,
+            ):
+                created = await controller.mutate(
+                    w.Create(
+                        server_instance_id=controller.instance_id,
+                        mutation_id="create",
+                        workspace_id="workspace",
+                    )
+                )
+                accepted = await controller.mutate(
+                    w.Start(
+                        server_instance_id=controller.instance_id,
+                        mutation_id="start",
+                        session_id=created.session_id,
+                        expected_seq=0,
+                        input=(w.TextInput(text="watch"),),
+                    )
+                )
+                await parked.wait()
+                while accepted.run_id not in controller.background_jobs._wake:
+                    await asyncio.sleep(0.01)
+                await controller.mutate(
+                    w.Steer(
+                        server_instance_id=controller.instance_id,
+                        mutation_id="steer",
+                        session_id=created.session_id,
+                        run_id=accepted.run_id,
+                        input=(w.TextInput(text="more"),),
+                    )
+                )
+                while len(requests) != 5:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(requests[-1].content, "more")
+                (root / "release").touch()
+                while (snapshot := (await controller.snapshots())[0]).active_run_id:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(snapshot.runs[-1].status, "completed")
+                self.assertEqual(len(requests), 6)
+                self.assertIn('"exit_code":7', requests[-1].content)
+                self.assertEqual(
+                    sum(":job:" in m.message_id for m in snapshot.messages), 1
+                )

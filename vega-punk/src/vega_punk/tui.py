@@ -60,6 +60,8 @@ def transcript(snapshot: w.Snapshot | w.ArchivedRun | None) -> Text:
     for run in runs:
         for message in messages.get(run.run_id, ()):
             role = "You" if message.role == "user" else "Vega-punk"
+            if ":job:" in message.message_id:
+                role = "Background job"
             suffix = "" if message.status == "complete" else f" · {message.status}"
             body.append(f"{role}{suffix}\n", style="bold cyan")
             for part in message.parts:
