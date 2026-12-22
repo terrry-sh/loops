@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Literal, Never
 from uuid import uuid4
 
-from eppect import Effect, Exit, fail
+from eppect import Effect, Exit, fail, for_each
 
 from vega_punk.context_budget import fit_context
 from vega_punk.domain import (
@@ -45,6 +45,7 @@ from vega_punk.services import (
     ToolStarted,
     emit,
 )
+from vega_punk.tools import ToolRegistry
 
 type SteeringBoundary = Literal["next_request", "end_turn", "request_limit"]
 type TakeSteering = Callable[
@@ -170,10 +171,8 @@ def _run(
         usage = state.usage.add(reply.usage)
         yield from emit(MessageAdded(state.run_id, message))
         final_text = reply.content if reply.finish_reason == "stop" else None
-        # Tool order and awaited sinks are the backpressure boundary.
-        results: list[ToolResult] = []
-        for call in message.tool_calls:
-            results.append((yield from _execute(state.run_id, call)))
+        reads = tools.parallel_reads if isinstance(tools, ToolRegistry) else frozenset()
+        results = yield from _batch(state.run_id, message.tool_calls, reads)
         state = _State(
             state.run_id,
             messages + tuple(results),
@@ -222,6 +221,26 @@ def _validate(
             "Tool calls require nonempty names and unique run-local IDs"
         )
     return None
+
+
+@fn
+def _batch(
+    run_id: str, calls: tuple[ToolCall, ...], reads: frozenset[str]
+) -> Gen[list[ToolResult], Never, ToolsKey | EventsKey]:
+    """Overlapping reads may finish out of order. Every other tool is a barrier."""
+    results: list[ToolResult] = []
+    while (start := len(results)) < len(calls):
+        end = start
+        while end < len(calls) and calls[end].name in reads:
+            end += 1
+        if end - start < 2:
+            results.append((yield from _execute(run_id, calls[start])))
+        else:
+            group = yield from for_each(
+                calls[start:end], lambda call: _execute(run_id, call), concurrency=4
+            )
+            results.extend(group)
+    return results
 
 
 @fn

@@ -27,6 +27,8 @@ class ContextualTool(Tool, Protocol):
 class ToolRegistry:
     tools: tuple[Tool, ...] = ()
     extra_tools: tuple[Tool, ...] = ()
+    # Concurrency is opt-in, including for third-party tools with familiar names.
+    parallel_reads: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         names = tuple(tool.definition.name for tool in self.tools + self.extra_tools)

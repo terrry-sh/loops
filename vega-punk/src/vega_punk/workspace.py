@@ -72,6 +72,7 @@ def workspace_tools(
     ]
     if os.name == "posix":
         tools.append(Discovery(root, "grep"))
+    parallel_reads = frozenset(tool.definition.name for tool in tools)
     if policy.allow_edits:
         files = WorkspaceFiles(root, max_bytes=max_bytes)
         tools.extend(
@@ -95,4 +96,4 @@ def workspace_tools(
     extras = tuple(
         tool for tool in available_extras if tool.definition.name in policy.extra_tools
     )
-    return ToolRegistry(tuple(tools), extras)
+    return ToolRegistry(tuple(tools), extras, parallel_reads)

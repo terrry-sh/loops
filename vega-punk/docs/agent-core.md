@@ -13,14 +13,17 @@ The [local demo](local-web.md) exercises the same model/tool path without provid
 | --- | --- |
 | `vega_punk.domain` | Frozen request/reply/message/result records and expected errors. |
 | `vega_punk.services` | Typed Model, Tools, and Events services; internal lifecycle records. |
-| `vega_punk.agent` | Request budget, response validation, sequential tool batches, continuation. |
+| `vega_punk.agent` | Request budget, response validation, ordered tool batches, continuation. |
 | `vega_punk.tools` | Explicit registry; expected tool failures become correlated results. |
 | `vega_punk.read_file` | Small bounded UTF-8 file tool with an explicit workspace root. |
 
 Each evaluation creates fresh run/message identities and conversation state.
 Instructions and tool definitions accompany each model request. Completed
 assistant messages and matching tool results enter the next request in source
-order. Tool-call IDs must be unique within the run; an invalid batch is rejected
+order. Consecutive workspace reads (read, read_file, ls, glob, grep) may
+overlap up to four at a time. Each still awaits its own start and finish events.
+Other tools are barriers. A custom registry defaults to sequential execution.
+Tool-call IDs must be unique within the run; an invalid batch is rejected
 before any of its tools execute. Unknown names become error observations. Each
 tool validates its own arguments; JSON Schema is descriptive metadata, not an
 automatic validator.
