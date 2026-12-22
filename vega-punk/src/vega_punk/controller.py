@@ -158,6 +158,7 @@ class Controller:
         self.project_instructions = project_instructions
         self.execution_policy = policy.label
         self.file_edits = policy.allow_edits
+        self.allow_explore = "explore" in policy.extra_tools
         self.command_timeout_seconds = policy.command_timeout_seconds
         self.context_window_tokens = policy.context_window_tokens
         self.output_reserve_tokens = 1024
@@ -642,6 +643,7 @@ class Controller:
                 workspace_agent(
                     request,
                     plan=extensions.run.plan,
+                    allow_explore=self.allow_explore,
                     run_id=identity,
                     take_steering=lambda boundary: self.take_steering(
                         identity, boundary

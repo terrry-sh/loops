@@ -85,8 +85,17 @@ final URL. The CLI enables it independently of shell access. Use
 
 Core tools are available according to the workspace policy. To opt into `diff`
 or `session_search`, add `--extra-tool diff` or `--extra-tool session_search` to
-either frontend command. Repeat the flag to enable both. Request inspection
-shows which tool definitions are core or extra.
+either frontend command. Repeat the flag to enable multiple extras. Request
+inspection shows which tool definitions are core or extra.
+
+Use `--extra-tool explore` with a live provider to let the model delegate up to
+three independent investigations per run, including in plan mode. Each child
+gets the same model and instructions, a fresh conversation and only local
+read and search tools. Children run concurrently within a single call and
+can each make four extra model requests. The parent receives ordered summaries
+of up to 5,000 bytes each. Cancelling the parent interrupts and joins the
+children. Successful child usage is included in the parent's token totals.
+The inspector records the parent requests and summaries, not child traces.
 
 With a live model, the `question` tool can pause a run for input. Pick a suggested
 answer or type your own. In the web frontend, **Try a watch question** tests the

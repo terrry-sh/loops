@@ -1,7 +1,7 @@
 """A lazy agent run expressed as Eppect generators with awaited lifecycle events."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Never
 from uuid import uuid4
 
@@ -69,6 +69,7 @@ def run_agent(
     run_id: str | None = None,
     take_steering: TakeSteering | None = None,
     prepare: Effect[None] | None = None,
+    additional_usage: Callable[[], ModelUsage] | None = None,
 ) -> Gen[RunResult, RunError, AgentRequirements]:
     """Each execution gets fresh identities, conversation state, and a generator."""
     identity = run_id or uuid4().hex
@@ -80,7 +81,12 @@ def run_agent(
         return emit(RunFinished(identity, outcome))
 
     # Effect finalization protects terminal delivery during cancellation.
-    return (yield from _run(request, state, take_steering, prepare).on_exit(finished))
+    run = _run(request, state, take_steering, prepare)
+    if additional_usage is not None:
+        run = run.map(
+            lambda result: replace(result, usage=result.usage.add(additional_usage()))
+        )
+    return (yield from run.on_exit(finished))
 
 
 @fn

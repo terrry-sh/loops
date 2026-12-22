@@ -10,7 +10,8 @@ from vega_punk import wire as w
 from vega_punk.agent import TakeSteering, run_agent
 from vega_punk.domain import RunError, RunRequest, RunResult, ToolDefinition, ToolError
 from vega_punk.effects import Gen, fn
-from vega_punk.services import AgentRequirements, ToolsKey
+from vega_punk.explore import Explore
+from vega_punk.services import AgentRequirements, ModelKey, ToolsKey
 from vega_punk.tools import ToolRegistry
 
 
@@ -50,6 +51,7 @@ def workspace_agent(
     request: RunRequest,
     *,
     plan: bool,
+    allow_explore: bool,
     run_id: str,
     take_steering: TakeSteering,
     prepare: Effect[None] | None,
@@ -64,9 +66,26 @@ def workspace_agent(
             tools=tuple(t for t in registry.tools if t.definition.name in allowed),
             extra_tools=(),
         )
+    child_usage = None
+    if allow_explore:
+        reads = ToolRegistry(
+            tuple(
+                t
+                for t in registry.tools
+                if t.definition.name in registry.parallel_reads
+            ),
+            parallel_reads=registry.parallel_reads,
+        )
+        explorer = Explore((yield from ModelKey.read()), reads, request)
+        registry = replace(registry, extra_tools=(*registry.extra_tools, explorer))
+        child_usage = explorer.total_usage
     registry = replace(registry, tools=(*registry.tools, UpdatePlan()))
     effect = run_agent(
-        request, run_id=run_id, take_steering=take_steering, prepare=prepare
+        request,
+        run_id=run_id,
+        take_steering=take_steering,
+        prepare=prepare,
+        additional_usage=child_usage,
     )
     scoped: Effect[RunResult, RunError, AgentRequirements] = provide_service(
         ToolsKey, registry

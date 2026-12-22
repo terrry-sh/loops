@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 type Provider = Literal["demo", "anthropic", "copilot"]
-type ExtraToolName = Literal["diff", "session_search"]
-EXTRA_TOOL_NAMES: tuple[ExtraToolName, ...] = ("diff", "session_search")
+type ExtraToolName = Literal["diff", "session_search", "explore"]
+EXTRA_TOOL_NAMES: tuple[ExtraToolName, ...] = ("diff", "session_search", "explore")
 type ModelFormat = Literal[
     "anthropic_messages", "chat_completions", "responses", "scripted_demo"
 ]
