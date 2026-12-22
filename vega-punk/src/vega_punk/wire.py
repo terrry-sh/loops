@@ -87,6 +87,28 @@ class SessionHistory(Record, frozen=True, kw_only=True):
     before: Seq | None = None
 
 
+class Changes(Record, frozen=True, kw_only=True):
+    session_id: Id
+    run_id: Id
+
+
+class Undo(Changes, frozen=True, kw_only=True):
+    server_instance_id: Id
+    expected_seq: Seq
+    path: str | None = None
+
+
+class ChangeView(Record, frozen=True, kw_only=True):
+    path: str
+    status: Literal["ready", "restored", "conflict"]
+    kind: Literal["created", "deleted", "modified"]
+    diff: str
+
+
+class Review(Record, frozen=True, kw_only=True):
+    files: tuple[ChangeView, ...]
+
+
 class InspectRun(Record, frozen=True, kw_only=True):
     session_id: Id
     run_id: Id
@@ -495,6 +517,7 @@ type RpcResult = (
     | SessionStatus
     | HistoryPage
     | RunInspection
+    | Review
     | Attached
     | Accepted
     | Steered

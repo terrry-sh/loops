@@ -1,6 +1,7 @@
 """One-loop session admission and bounded snapshot/tail projection."""
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Literal, Never
@@ -20,6 +21,7 @@ from eppect import (
 from vega_punk import wire as w
 from vega_punk.agent import SteeringBoundary
 from vega_punk.background_jobs import BackgroundJobs
+from vega_punk.checkpoints import Checkpoints
 from vega_punk.conversation_context import (
     extend_memory,
     model_context,
@@ -38,6 +40,7 @@ from vega_punk.domain import (
     ToolError,
     UserMessage,
 )
+from vega_punk.file_io import join_owned, run_owned
 from vega_punk.planning import workspace_agent
 from vega_punk.question import QuestionPrompt
 from vega_punk.run_inspection import inspect_run, instruction_sections, record_request
@@ -179,6 +182,8 @@ class Controller:
         self.roots: dict[str, Fiber[RunResult, RunError]] = {}
         self.run_sessions: dict[str, str] = {}
         self.background_jobs: BackgroundJobs | None = None
+        self.checkpoints: Checkpoints | None = None
+        self._restoring = False
         self.workspace_diff: WorkspaceDiff | None = None
         self._question_waiters: dict[str, asyncio.Future[str]] = {}
         self.launch: Launch | None = None
@@ -214,6 +219,7 @@ class Controller:
                 "vega.session_history",
                 "vega.run_inspection",
             )
+            + (("vega.changes",) if self.checkpoints else ())
             + (("vega.demo", "vega.demo_question") if self.provider == "demo" else ()),
             storage_status=self.storage_status,
             capabilities=w.Capabilities(
@@ -227,7 +233,49 @@ class Controller:
         )
 
     async def dispatch(self, request: w.RpcRequest) -> w.RpcResult:
+        if request.method == "run/changes":
+            return await self.changes(w.decode_params(request.params, w.Changes))
+        if request.method == "run/undo":
+            return await self.changes(w.decode_params(request.params, w.Undo))
         return self.handle(request)
+
+    async def changes(self, params: w.Changes) -> w.Review:
+        return await join_owned(asyncio.create_task(self._changes(params)))
+
+    async def _changes(self, params: w.Changes) -> w.Review:
+        journal = self.checkpoints
+        if not self.accepting or journal is None or self.storage_status == "failed":
+            raise w.ProtocolError("unavailable", "File checkpoints are unavailable")
+        snapshot = self._session(params.session_id).snapshot
+        if self._restoring or snapshot.active_run_id == params.run_id:
+            raise w.ProtocolError(
+                "session_busy", "Wait for the current operation to finish"
+            )
+        restoring = isinstance(params, w.Undo)
+        if isinstance(params, w.Undo):
+            if (
+                params.server_instance_id != self.instance_id
+                or params.expected_seq != snapshot.seq
+            ):
+                raise w.ProtocolError(
+                    "conflict", "Session changed. Review the changes again."
+                )
+            if self.run_sessions or (
+                self.background_jobs and self.background_jobs.running
+            ):
+                raise w.ProtocolError(
+                    "session_busy", "Finish active runs and jobs before restoring files"
+                )
+            self._restoring = True
+        try:
+            return await run_owned(lambda cancelled: journal.review(params, cancelled))
+        except sqlite3.Error as error:
+            raise w.ProtocolError(
+                "storage_unavailable", "Cannot access file checkpoints"
+            ) from error
+        finally:
+            if restoring:
+                self._restoring = False
 
     async def mutate(self, params: MutationParams) -> MutationResult:
         return self._mutate(params)
@@ -355,6 +403,8 @@ class Controller:
         *,
         fork_entries: dict[int, w.ArchivedRun] | None = None,
     ) -> MutationResult:
+        if self._restoring:
+            raise w.ProtocolError("session_busy", "Restoring a workspace checkpoint")
         if not self.accepting:
             raise w.ProtocolError("unavailable", "Backend is shutting down")
         if params.server_instance_id != self.instance_id:
@@ -529,6 +579,8 @@ class Controller:
         del self.sessions[params.session_id]
 
         def close_observers() -> None:
+            if not self.durable_sessions and self.checkpoints is not None:
+                self.checkpoints.forget(params.session_id)
             if self.background_jobs is not None:
                 self.background_jobs.stop_session(params.session_id)
             for identity, subscription in tuple(self.subscriptions.items()):
@@ -652,6 +704,8 @@ class Controller:
                     request,
                     plan=extensions.run.plan,
                     allow_explore=self.allow_explore,
+                    checkpoints=self.checkpoints,
+                    session_id=old.session_id,
                     run_id=identity,
                     take_steering=lambda boundary: self._boundary(identity, boundary),
                     prepare=diff.prepare(identity) if diff is not None else None,

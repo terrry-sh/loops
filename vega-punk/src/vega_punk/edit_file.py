@@ -5,8 +5,8 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
@@ -102,6 +102,7 @@ class FileChange:
     content: str = ""
     old_text: str = ""
     edits: tuple[_Replacement, ...] = ()
+    restore_mode: int | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,7 @@ class WorkspaceFiles:
     root: Path
     max_bytes: int = 65536
     _lock: Lock = field(default_factory=Lock, repr=False, compare=False)
+    journal: Callable[[_PreparedChange], AbstractContextManager[None]] | None = None
 
     def __post_init__(self) -> None:
         if os.name != "posix":
@@ -235,7 +237,8 @@ class WorkspaceFiles:
             for item in prepared:
                 if cancelled.is_set():
                     raise ValueError("Edit cancelled")
-                receipt = self._apply_prepared(item, cancelled)
+                with self.journal(item) if self.journal else nullcontext():
+                    receipt = self._apply_prepared(item, cancelled)
                 applied.append(item.change.path)
             result: dict[str, list[str]] = {"applied": applied}
             return json.dumps(result) if batch else receipt
@@ -304,6 +307,7 @@ class WorkspaceFiles:
                 item.change.path,
                 item.old,
                 item.new,
+                item.change.restore_mode,
             )
 
     def _check_unchanged(self, parent: int, name: str, before: _Snapshot) -> None:
@@ -321,6 +325,7 @@ class WorkspaceFiles:
         relative: str,
         old: str,
         new: str,
+        restore_mode: int | None = None,
     ) -> str:
         temporary = ".vega-edit-" + uuid4().hex
         created = False
@@ -336,7 +341,11 @@ class WorkspaceFiles:
                     if written <= 0:
                         raise OSError("File write made no progress")
                     position += written
-                if before is not None:
+                if restore_mode is not None:
+                    if not 0 <= restore_mode <= 0o777:
+                        raise ValueError("Invalid checkpoint permissions")
+                    os.fchmod(descriptor, restore_mode)
+                elif before is not None:
                     os.fchmod(descriptor, stat.S_IMODE(before.info.st_mode))
                 os.fsync(descriptor)
             finally:

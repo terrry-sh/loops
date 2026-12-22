@@ -143,7 +143,13 @@ class DurableController(Controller):
             except StoreError as error:
                 raise w.ProtocolError("storage_unavailable", str(error)) from error
 
+    async def changes(self, params: w.Changes) -> w.Review:
+        async with self._transactions:
+            return await super().changes(params)
+
     async def _request(self, request: w.RpcRequest) -> w.RpcResult:
+        if request.method in ("run/changes", "run/undo"):
+            return await super().dispatch(request)
         if request.method == "session/fork":
             return await self._fork_mutation(
                 w.decode_params(request.params, w.ForkSession)

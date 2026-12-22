@@ -8,6 +8,7 @@ from eppect import Effect, fail, provide_service, succeed
 
 from vega_punk import wire as w
 from vega_punk.agent import TakeSteering, run_agent
+from vega_punk.checkpoints import Checkpoints
 from vega_punk.domain import RunError, RunRequest, RunResult, ToolDefinition, ToolError
 from vega_punk.effects import Gen, fn
 from vega_punk.explore import Explore
@@ -52,6 +53,8 @@ def workspace_agent(
     *,
     plan: bool,
     allow_explore: bool,
+    checkpoints: Checkpoints | None = None,
+    session_id: str = "",
     run_id: str,
     take_steering: TakeSteering,
     prepare: Effect[None] | None,
@@ -65,6 +68,13 @@ def workspace_agent(
             registry,
             tools=tuple(t for t in registry.tools if t.definition.name in allowed),
             extra_tools=(),
+        )
+    elif checkpoints is not None:
+        registry = replace(
+            registry,
+            tools=tuple(
+                checkpoints.bind(tool, session_id, run_id) for tool in registry.tools
+            ),
         )
     child_usage = None
     if allow_explore:

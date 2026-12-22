@@ -10,6 +10,7 @@ from eppect import Fiber, Layer, ManagedRuntime
 
 from vega_punk.anthropic import AnthropicConfig, anthropic_layer
 from vega_punk.background_jobs import BackgroundJobs
+from vega_punk.checkpoints import Checkpoints
 from vega_punk.controller import Controller
 from vega_punk.copilot import CopilotConfig, open_copilot_model
 from vega_punk.demo_model import DemoModel
@@ -100,6 +101,10 @@ async def open_workspace(
                 project_instructions=instructions,
             )
 
+        if policy.allow_edits:
+            checkpoints = Checkpoints(root, state_file)
+            controller.checkpoints = checkpoints
+            stack.callback(checkpoints.db.close)
         controller.output_reserve_tokens = output_reserve
         if isinstance(model_config, CopilotConfig):
             model_layer = Layer.succeed(

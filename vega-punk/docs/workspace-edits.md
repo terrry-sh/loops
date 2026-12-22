@@ -95,3 +95,30 @@ changes file identity and can break hard-link relationships. Ownership, ACLs,
 extended attributes, and crash recovery are not preserved/implemented; ordinary
 mode bits are the metadata preserved here. A filesystem stall may delay joined
 cancellation. This initial implementation requires POSIX filesystem APIs.
+
+## Run checkpoints
+
+When edits are enabled, the controller checkpoints each file changed by
+`edit`, `write`, `patch`, `edit_file` or `create_file`. The first original
+and the last written version belong to the source session and run. Overlapping
+edits from another writer invalidate automatic restore. The journal stores
+full plaintext file contents and ordinary permission bits in the session
+database, or in memory for ephemeral sessions. Keep the database and backups
+private. Session deletion removes its checkpoints. Forks and JSONL exports
+omit the journal, though tool receipts and prompts can contain file text.
+
+The `vega.changes` extension provides `run/changes` with `session_id` and
+`run_id` for finished runs. The returned file list includes status, operation
+and a bounded diff preview. Use `run/undo` with the same fields plus the
+server instance ID (`server_instance_id`) and session sequence (`expected_seq`)
+from review. An optional `path` selects one recorded file. Repeated undo skips
+already restored files. An old server or session sequence requires a new review.
+
+Undo requires idle runs and background jobs throughout the workspace. It
+checks all selected paths before changing any, rejects divergent content or
+permissions, and rechecks each path at commit. Like patch, each file commits
+individually. A late error may leave earlier restores in place. SQLite and the
+filesystem cannot commit atomically together. Inspect the workspace after
+a crash or storage failure. Undo does not restore ownership, extended metadata,
+directories, command side effects, or Git state. Review shell changes separately
+with Git or the optional run-time diff tool.

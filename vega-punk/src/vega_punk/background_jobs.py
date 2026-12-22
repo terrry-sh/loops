@@ -120,6 +120,10 @@ class BackgroundJobs:
         self._notifications: dict[str, dict[str, _Job]] = {}
         self._wake: dict[str, asyncio.Event] = {}
 
+    @property
+    def running(self) -> bool:
+        return any(not job.task.done() for job in self._jobs.values())
+
     def start(
         self, run_id: str, runner: RunCommand, arguments: CommandArguments
     ) -> str | ToolError:
