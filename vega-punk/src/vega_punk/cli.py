@@ -2,10 +2,12 @@ import asyncio
 import os
 import sys
 from argparse import ArgumentParser
+from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
 
 from vega_punk.domain import EXTRA_TOOL_NAMES, ExtraToolName
+from vega_punk.worktrees import Worktrees
 
 
 def main() -> None:
@@ -15,6 +17,11 @@ def main() -> None:
     )
     shared = ArgumentParser(add_help=False)
     shared.add_argument("--root", type=Path, default=Path.cwd())
+    shared.add_argument(
+        "--worktree",
+        metavar="NAME",
+        help="Create or reopen a named Git worktree on vega/NAME",
+    )
     shared.add_argument(
         "--provider", choices=("demo", "anthropic", "copilot"), default="demo"
     )
@@ -108,6 +115,11 @@ def main() -> None:
         "tui", parents=[shared], help="Open the terminal frontend"
     )
 
+    worktree = commands.add_parser("worktree", help="Manage isolated Git workspaces")
+    worktree.add_argument("action", choices=("create", "list", "status", "remove"))
+    worktree.add_argument("name", nargs="?")
+    worktree.add_argument("--root", type=Path, default=Path.cwd())
+    worktree.add_argument("--base", help="Starting commit for create (default HEAD)")
     arguments = parser.parse_args()
     command: object = arguments.command
     if command is None:
@@ -121,6 +133,31 @@ def main() -> None:
     from vega_punk.workspace import WorkspacePolicy
 
     root: Path = arguments.root
+    if command == "worktree":
+        name: str | None = arguments.name
+        action: str = arguments.action
+        base: str | None = arguments.base
+        if (action == "list") != (name is None):
+            worktree.error("Supply a name for create, status or remove only")
+        if base is not None and action != "create":
+            worktree.error("--base requires create")
+        try:
+            trees = Worktrees(root)
+            if name is None:
+                for path in trees.list():
+                    print(path.name, path)
+            elif action == "create":
+                with trees.use(name, base=base) as path:
+                    print(path)
+            elif action == "status":
+                print(trees.status(name))
+            else:
+                trees.remove(name)
+                print(f"Removed {name}. Kept branch vega/{name}.")
+        except (OSError, ValueError) as error:
+            worktree.error(str(error))
+        return
+
     state_file: Path | None = arguments.state_file
     ephemeral: bool = arguments.ephemeral
     allow_edits: bool = arguments.allow_edits
@@ -177,37 +214,42 @@ def main() -> None:
         parser.error("--model requires --provider anthropic or copilot")
 
     try:
-        if state_file is None and not ephemeral:
-            state_file = workspace_state_file(root, config)
-        if command == "tui":
-            stdin_is_tty: bool = sys.stdin.isatty()
-            stdout_is_tty: bool = sys.stdout.isatty()
-            if not stdin_is_tty or not stdout_is_tty:
-                tui_command.error("an interactive terminal is required")
-            from vega_punk.tui import run_terminal
+        with ExitStack() as stack:
+            worktree_name: str | None = arguments.worktree
+            if worktree_name is not None:
+                root = stack.enter_context(Worktrees(root).use(worktree_name))
+                print(f"Worktree vega/{worktree_name} · {root}", file=sys.stderr)
+            if state_file is None and not ephemeral:
+                state_file = workspace_state_file(root, config)
+            if command == "tui":
+                stdin_is_tty: bool = sys.stdin.isatty()
+                stdout_is_tty: bool = sys.stdout.isatty()
+                if not stdin_is_tty or not stdout_is_tty:
+                    tui_command.error("an interactive terminal is required")
+                from vega_punk.tui import run_terminal
 
-            asyncio.run(
-                run_terminal(
-                    root, model_config=config, policy=policy, state_file=state_file
+                asyncio.run(
+                    run_terminal(
+                        root, model_config=config, policy=policy, state_file=state_file
+                    )
                 )
-            )
-        else:
-            from vega_punk.server import serve
+            else:
+                from vega_punk.server import serve
 
-            web_dist: Path = arguments.web_dist
-            port: int = arguments.port
-            companion_port: int | None = arguments.companion_port
-            asyncio.run(
-                serve(
-                    root,
-                    web_dist,
-                    port,
-                    companion_port=companion_port,
-                    model_config=config,
-                    policy=policy,
-                    state_file=state_file,
+                web_dist: Path = arguments.web_dist
+                port: int = arguments.port
+                companion_port: int | None = arguments.companion_port
+                asyncio.run(
+                    serve(
+                        root,
+                        web_dist,
+                        port,
+                        companion_port=companion_port,
+                        model_config=config,
+                        policy=policy,
+                        state_file=state_file,
+                    )
                 )
-            )
     except (StoreError, OSError, ValueError) as error:
         parser.error(str(error))
     except KeyboardInterrupt:

@@ -33,6 +33,37 @@ Use **Queue next** or **Alt+Enter** to add a separate follow-up while the curren
 task is running. Follow-ups run in order after success. A stop, failure, or
 restart pauses unstarted follow-ups so you can resume or remove them.
 
+## Isolated Git worktrees
+
+Start each task in a separate frontend process. Use a distinct port for
+each web server. Run the following from the repository checkout.
+
+```sh
+vega-punk tui --worktree parser
+vega-punk serve --worktree docs --port 7441 --web-dist vega-punk/web/dist
+vega-punk worktree list
+vega-punk worktree status parser
+```
+
+The first launch creates branch `vega/parser` from committed HEAD. Local
+uncommitted files stay in the original checkout. For a different starting
+point use `vega-punk worktree create parser --base main` before launching.
+Use `--root` to specify the source repository. The checkout lives under
+the XDG state directory. The CLI selects it before loading AGENTS.md,
+tools, sessions and checkpoints. Each named worktree has its own default
+session database. Python callers can use `with Worktrees(root).use("parser")
+as path:` from `vega_punk.worktrees` around `open_workspace(path)`.
+
+Closing a frontend releases the name and leaves your work intact. The next
+launch reuses that checkout. Use normal Git commands in the displayed path
+to commit changes and merge the branch when ready. No automatic commit,
+merge or push occurs. `vega-punk worktree remove parser` removes a clean
+managed checkout and keeps its branch and session history. It refuses
+modified, untracked or ignored files, an unexpected branch, or a worktree
+leased through `--worktree`. Other Git clients do not participate in this
+lease. Worktrees share repository metadata and host command permissions.
+Exploration agents remain read-only in their parent's checkout.
+
 ## Plans and checklists
 
 Select **Plan only** for a new task or queued follow-up. The backend gives that
