@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -6,8 +8,13 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+from eppect import succeed
+
+from vega_punk import wire as w
 from vega_punk.cli import main
-from vega_punk.runtime import workspace_state_file
+from vega_punk.domain import ModelReply, ToolCall, ToolResult
+from vega_punk.runtime import open_workspace, workspace_state_file
+from vega_punk.workspace import WorkspacePolicy
 from vega_punk.worktrees import Worktrees
 
 
@@ -104,3 +111,71 @@ class WorktreesTest(TestCase):
         self.assertEqual(
             serve.await_args.kwargs["state_file"], workspace_state_file(path, None)
         )
+
+    def test_parallel_backends_and_undo_are_isolated(self):
+        class Model:
+            def generate(self, request):
+                last = request.messages[-1]
+                if isinstance(last, ToolResult):
+                    return succeed(ModelReply("done"))
+                args = json.dumps({"path": "file", "content": last.content})
+                return succeed(
+                    ModelReply(
+                        tool_calls=(ToolCall("write", "write", args),),
+                        finish_reason="tool_calls",
+                    )
+                )
+
+        async def edit(controller, value):
+            created = await controller.mutate(
+                w.Create(
+                    server_instance_id=controller.instance_id,
+                    mutation_id="create",
+                    workspace_id="workspace",
+                )
+            )
+            run = await controller.mutate(
+                w.Start(
+                    server_instance_id=controller.instance_id,
+                    mutation_id="start",
+                    session_id=created.session_id,
+                    expected_seq=0,
+                    input=(w.TextInput(text=value),),
+                )
+            )
+            while (snapshot := (await controller.snapshots())[0]).active_run_id:
+                await asyncio.sleep(0.01)
+            self.assertEqual(snapshot.runs[-1].status, "completed")
+            return w.Undo(
+                session_id=created.session_id,
+                run_id=run.run_id,
+                server_instance_id=controller.instance_id,
+                expected_seq=snapshot.seq,
+            )
+
+        def backend(root):
+            return open_workspace(
+                root,
+                policy=WorkspacePolicy(allow_edits=True),
+                state_file=workspace_state_file(root, None),
+            )
+
+        async def verify(left, right):
+            async with asyncio.timeout(5), backend(left) as a, backend(right) as b:
+                undo, _ = await asyncio.gather(edit(a, "first"), edit(b, "second"))
+                self.assertEqual((left / "file").read_text(), "first")
+                self.assertEqual((right / "file").read_text(), "second")
+                with self.assertRaises(w.ProtocolError):
+                    await b.changes(undo)
+                await a.changes(undo)
+                self.assertEqual((left / "file").read_text(), "original")
+                self.assertEqual((right / "file").read_text(), "second")
+                self.assertEqual((self.root / "file").read_text(), "dirty")
+
+        (self.root / "file").write_text("dirty")
+        with (
+            self.trees.use("first") as left,
+            self.trees.use("second") as right,
+            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+        ):
+            asyncio.run(verify(left, right))
