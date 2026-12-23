@@ -73,8 +73,10 @@ from .interop import callback as callback
 from .interop import try_blocking as try_blocking
 from .latch import Latch as Latch
 from .layer import provide as provide
+from .pool import Pool as Pool
 from .pubsub import PubSub as PubSub
 from .queue import Queue as Queue
+from .rate_limiter import RateLimiter as RateLimiter
 from .ref import Ref as Ref
 from .ref import SynchronizedRef as SynchronizedRef
 from .result import Err as Err
@@ -114,8 +116,10 @@ __all__ = [
     "ManagedRuntime",
     "MemoMap",
     "Ok",
+    "Pool",
     "PubSub",
     "Queue",
+    "RateLimiter",
     "Ref",
     "Reference",
     "Restore",

@@ -27,8 +27,11 @@ class WorkspacePolicy:
     allow_webfetch: bool = False
     extra_tools: frozenset[ExtraToolName] = frozenset()
     context_window_tokens: int = 32768
+    requests_per_minute: int | None = None
 
     def __post_init__(self) -> None:
+        if self.requests_per_minute is not None and self.requests_per_minute < 1:
+            raise ValueError("Requests per minute must be positive")
         if not self.extra_tools.issubset(EXTRA_TOOL_NAMES):
             raise ValueError("Unknown extra tool")
         if not 4096 <= self.context_window_tokens <= 2_000_000:

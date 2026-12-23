@@ -3,11 +3,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
-from eppect import ManagedRuntime, from_awaitable, succeed
+from eppect import Layer, ManagedRuntime, RateLimiter, from_awaitable, succeed, sync
 
 from vega_punk.domain import ModelReply, ModelUsage, RunRequest, ToolCall, ToolResult
 from vega_punk.planning import workspace_agent
-from vega_punk.services import make_layer
+from vega_punk.services import ModelLimiter, make_layer
 from vega_punk.workspace import WorkspacePolicy, workspace_tools
 
 
@@ -38,6 +38,14 @@ def delegate():
 
 class ExploreTest(IsolatedAsyncioTestCase):
     async def test_isolation_order_budget_and_usage(self):
+        admissions = []
+
+        class CountingLimiter(RateLimiter):
+            def take(self, cost=1):
+                return (
+                    super().take(cost).and_then(sync(lambda: admissions.append(cost)))
+                )
+
         children = []
         both = asyncio.Event()
 
@@ -98,11 +106,16 @@ class ExploreTest(IsolatedAsyncioTestCase):
             )
             async with (
                 asyncio.timeout(4),
-                ManagedRuntime.make(make_layer(Model(), tools, Sink())) as runtime,
+                ManagedRuntime.make(
+                    make_layer(Model(), tools, Sink()).merge(
+                        Layer.succeed(ModelLimiter, CountingLimiter(10, 60))
+                    )
+                ) as runtime,
             ):
                 result = await runtime.run_promise(parent())
             self.assertFalse((root / "bad").exists())
             self.assertEqual(result.usage.input_tokens, 84)
+            self.assertEqual(len(admissions), 7)  # Three parent and four child calls.
             answers = [m for m in result.messages if isinstance(m, ToolResult)]
             self.assertEqual(answers[0].content, "Task 1: first\n\nTask 2: second")
             self.assertTrue(answers[1].is_error)

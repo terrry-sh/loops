@@ -6,7 +6,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
 
-from eppect import Fiber, Layer, ManagedRuntime
+from eppect import Fiber, Layer, ManagedRuntime, RateLimiter
 
 from vega_punk.anthropic import AnthropicConfig, anthropic_layer
 from vega_punk.background_jobs import BackgroundJobs
@@ -18,7 +18,7 @@ from vega_punk.domain import Provider, RunError, RunResult
 from vega_punk.durable_controller import DurableController
 from vega_punk.file_io import run_owned
 from vega_punk.project_context import project_instructions
-from vega_punk.services import EventsKey, ModelKey, ToolsKey
+from vega_punk.services import EventsKey, ModelKey, ModelLimiter, ToolsKey
 from vega_punk.session_search import SessionSearch
 from vega_punk.session_store import SessionStore, StoreIdentity
 from vega_punk.tools import Tool
@@ -133,18 +133,24 @@ async def open_workspace(
         if "session_search" in policy.extra_tools:
             extras.append(SessionSearch(controller))
 
-        resources = model_layer.merge(
-            Layer.succeed(
-                ToolsKey,
-                workspace_tools(
-                    root,
-                    policy,
-                    ask=controller.ask_question,
-                    jobs=jobs,
-                    available_extras=tuple(extras),
-                ),
+        rpm = policy.requests_per_minute
+        limiter = RateLimiter(rpm, 60) if rpm is not None else None
+        resources = (
+            model_layer.merge(Layer.succeed(ModelLimiter, limiter))
+            .merge(
+                Layer.succeed(
+                    ToolsKey,
+                    workspace_tools(
+                        root,
+                        policy,
+                        ask=controller.ask_question,
+                        jobs=jobs,
+                        available_extras=tuple(extras),
+                    ),
+                )
             )
-        ).merge(Layer.succeed(EventsKey, controller))
+            .merge(Layer.succeed(EventsKey, controller))
+        )
         runtime = await stack.enter_async_context(ManagedRuntime.make(resources))
         # Initialize the services before admitting runs so cancellation can
         # reach the agent's terminal-event handler even on the first run.

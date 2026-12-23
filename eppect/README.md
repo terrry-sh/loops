@@ -63,3 +63,20 @@ unbounded, so consume the feed promptly and close unused subscriptions.
 
 Run the runtime tests from the workspace root with
 `uv run --locked --package eppect python -m unittest discover -s eppect/tests`.
+
+## Pools and request limits
+
+`Pool.make(acquire, size=4)` evaluates the acquisition four times in a
+private scope. Supply `acquire_release` for resources that need disposal.
+Partial initialization rolls back. Use `pool.use(callback)` for a single
+operation or `pool.get()` in a nested scope for a longer lease. Checkouts
+wait in FIFO order. Returning from the callback, failing or cancelling
+returns the item. Closing the owner waits for leases and then releases
+the resources. Keep leases shorter than the owner lifetime.
+
+`RateLimiter.make(30, interval=60)` creates a FIFO rolling-window limiter.
+Share one instance among competing fibers. `limiter.take(cost=2)` consumes
+two units when admitted. `limiter.limit(effect)` waits before evaluating an
+effect, without restricting how many admitted requests run concurrently.
+The interval is in seconds and uses Eppect's Clock. Cancelling a queued
+request consumes no units. An admitted request counts even when it fails.

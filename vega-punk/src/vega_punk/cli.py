@@ -35,6 +35,11 @@ def main() -> None:
         default=32768,
         help="Estimated model context limit including output (default: 32768 tokens)",
     )
+    shared.add_argument(
+        "--requests-per-minute",
+        type=int,
+        help="Limit model requests across sessions and exploration agents in this process",
+    )
     shared.add_argument("--model-timeout", type=float, default=120)
     edit_tools = shared.add_mutually_exclusive_group()
     edit_tools.add_argument(
@@ -167,6 +172,7 @@ def main() -> None:
     allow_webfetch: bool = arguments.allow_webfetch
     extra_tools: list[ExtraToolName] = arguments.extra_tool
     context_window: int = arguments.context_window
+    requests_per_minute: int | None = arguments.requests_per_minute
     try:
         policy = WorkspacePolicy(
             allow_edits=allow_edits,
@@ -176,6 +182,7 @@ def main() -> None:
             allow_webfetch=allow_webfetch,
             extra_tools=frozenset(extra_tools),
             context_window_tokens=context_window,
+            requests_per_minute=requests_per_minute,
         )
     except ValueError as error:
         parser.error(str(error))

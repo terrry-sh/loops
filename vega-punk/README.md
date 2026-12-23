@@ -146,6 +146,11 @@ With a live model, the `question` tool can pause a run for input. Pick a suggest
 answer or type your own. In the web frontend, **Try a watch question** tests the
 same reply flow with the scripted demo and no model credentials.
 
+Use `--requests-per-minute 30` to admit at most 30 model calls per rolling
+minute across all sessions and exploration children in one backend. Waiting
+can be cancelled. The default is unlimited. Separate processes, including
+other worktree frontends, have separate limits.
+
 ### GitHub Copilot
 
 Set `COPILOT_GITHUB_TOKEN` to a GitHub token with access to Copilot inference.

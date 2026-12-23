@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Never, Protocol, runtime_checkable
 
-from eppect import Effect, Exit, Layer, ServiceKey
+from eppect import Effect, Exit, Layer, RateLimiter, Reference, ServiceKey
 
 from vega_punk.domain import (
     AssistantMessage,
@@ -128,6 +128,14 @@ class RunTools(Tools, Protocol):
 
 class Events(Protocol):
     def emit(self, event: AgentEvent) -> Effect[None, Never, Never]: ...
+
+
+class ModelLimiter(Reference[RateLimiter | None]):
+    """One optional shared budget for all requests in a workspace backend."""
+
+    @classmethod
+    def default(cls) -> RateLimiter | None:
+        return None
 
 
 class ModelKey(ServiceKey[Model]):

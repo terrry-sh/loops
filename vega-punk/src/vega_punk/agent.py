@@ -35,6 +35,7 @@ from vega_punk.services import (
     MessageStarted,
     MessageTextDelta,
     ModelKey,
+    ModelLimiter,
     ModelStarted,
     RunFinished,
     RunStarted,
@@ -140,6 +141,9 @@ def _run(
             prefix += 1
         steering_ids = steering_ids.union(message.message_id for message in steering)
         message_id = uuid4().hex
+        limiter = yield from ModelLimiter.read()
+        if limiter is not None:
+            yield from limiter.take()
         model = yield from ModelKey.read()
         yield from emit(
             ModelStarted(
