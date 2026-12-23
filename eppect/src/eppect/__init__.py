@@ -66,6 +66,8 @@ from .context import Context as Context
 from .context import Tag as Tag
 from .context import provide_context as provide_context
 from .deferred import Deferred as Deferred
+from .fibers import FiberMap as FiberMap
+from .fibers import FiberSet as FiberSet
 from .interop import blocking as blocking
 from .interop import callback as callback
 from .interop import try_blocking as try_blocking
@@ -84,6 +86,7 @@ from .scope import add_finalizer as add_finalizer
 from .semaphore import Semaphore as Semaphore
 from .sink import Sink as Sink
 from .stream import Stream as Stream
+from .subscription_ref import SubscriptionRef as SubscriptionRef
 
 __all__ = [
     "AsyncEffectError",
@@ -103,6 +106,8 @@ __all__ = [
     "FailReason",
     "Fiber",
     "FiberFailure",
+    "FiberMap",
+    "FiberSet",
     "InterruptReason",
     "Latch",
     "Layer",
@@ -119,8 +124,9 @@ __all__ = [
     "Scope",
     "Semaphore",
     "ServiceKey",
-    "Stream",
     "Sink",
+    "Stream",
+    "SubscriptionRef",
     "SynchronizedRef",
     "Tag",
     "TaggedError",
@@ -156,10 +162,10 @@ __all__ = [
     "run_value_sync",
     "schedule",
     "scope",
-    "stream",
-    "sink",
     "scoped",
+    "sink",
     "sleep",
+    "stream",
     "succeed",
     "suspend",
     "sync",
