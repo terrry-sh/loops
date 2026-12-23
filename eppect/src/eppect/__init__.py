@@ -89,6 +89,9 @@ from .semaphore import Semaphore as Semaphore
 from .sink import Sink as Sink
 from .stream import Stream as Stream
 from .subscription_ref import SubscriptionRef as SubscriptionRef
+from .workflow import Workflow as Workflow
+from .workflow import WorkflowCodec as WorkflowCodec
+from .workflow import WorkflowError as WorkflowError
 
 __all__ = [
     "AsyncEffectError",
@@ -136,6 +139,9 @@ __all__ = [
     "TaggedError",
     "TimeoutException",
     "UnknownError",
+    "Workflow",
+    "WorkflowCodec",
+    "WorkflowError",
     "acquire_release",
     "add_finalizer",
     "all",

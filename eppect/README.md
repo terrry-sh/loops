@@ -80,3 +80,54 @@ two units when admitted. `limiter.limit(effect)` waits before evaluating an
 effect, without restricting how many admitted requests run concurrently.
 The interval is in seconds and uses Eppect's Clock. Cancelling a queued
 request consumes no units. An admitted request counts even when it fails.
+
+## Durable workflows
+
+`Workflow.run` re-evaluates an Eppect program against a local SQLite
+journal. Name each activity once, and use a stable input key for every
+external operation. Keep all side effects inside activities. Code between
+them executes again on resume.
+
+```python
+from pathlib import Path
+import eppect as ep
+
+@ep.fn
+def prepare(workflow: ep.Workflow):
+    report = yield from workflow.activity(
+        "build-report", ep.succeed("ready"), key="source-v1"
+    )
+    decision = yield from workflow.wait_for("review")
+    return report, decision
+
+async def example(journal: Path):
+    run = ep.Workflow.run(journal, "task-1", prepare)
+    first = await ep.run_async(run.result())
+    if isinstance(first, ep.Err) and first.error.kind == "waiting":
+        # In a real application this comes from the reviewer, possibly later.
+        await ep.run_async(ep.Workflow.run(
+            journal, "task-1", lambda w: w.signal("review", "approved")
+        ))
+    return await ep.run_async(run)
+```
+
+A missing signal records a wait and returns a typed `WorkflowError` with
+`kind="waiting"` and the step name. The caller can exit and run the same
+program after delivering the signal. Repeating the same answer is safe.
+A conflicting answer, input key, codec name or workflow version is rejected.
+Use a fresh workflow ID for independent work. Use `activity_with` and
+`WorkflowCodec(name, encode, decode)` for typed results beyond UTF-8 text.
+Codecs convert to and from bytes. Change the codec name when its format changes.
+
+The journal commits a running marker before starting an activity. It saves
+a successful result before continuing. An interruption, failed activity or
+crash can leave an uncertain external outcome. Reopening then reports
+`kind="uncertain"` without retrying the action. Inspect the external system
+first. In a new owner, call `w.reconcile(name, key=key, result=encoded_bytes)`
+to record a known result, or explicitly pass `result=None` to permit a retry
+after confirming it is safe. Use idempotency keys for external writes.
+
+Use an existing private directory outside the repository. The journal stores
+keys, signals and results in plaintext. Each POSIX journal has one exclusive
+owner at a time. `Workflow.open` returns a scoped handle for custom drivers.
+The caller controls resumption. There is no background scheduler.
