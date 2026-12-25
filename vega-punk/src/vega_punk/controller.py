@@ -184,6 +184,7 @@ class Controller:
         self.background_jobs: BackgroundJobs | None = None
         self.checkpoints: Checkpoints | None = None
         self._restoring = False
+        self.on_run_update: Callable[[w.Snapshot], None] | None = None
         self.workspace_diff: WorkspaceDiff | None = None
         self._question_waiters: dict[str, asyncio.Future[str]] = {}
         self.launch: Launch | None = None
@@ -1149,6 +1150,15 @@ class Controller:
     def _publish(
         self, candidate: w.Snapshot, event_type: w.EventType, data: w.EventData
     ) -> None:
+        # Durable controllers reach this point only after committing the change.
+        if self.on_run_update is not None and (
+            event_type in ("run/started", "run/finished")
+            or (
+                event_type in ("run/updated", "tool/updated")
+                and candidate.active_run_id is not None
+            )
+        ):
+            self.on_run_update(candidate)
         for identity, subscription in tuple(self.subscriptions.items()):
             if subscription.session_id != candidate.session_id:
                 continue

@@ -7,10 +7,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from rich.text import Text
-from textual import events
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.driver import Driver
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Footer, Select, Static, TextArea
 
@@ -21,6 +22,7 @@ from vega_punk.controller import (
     MutationResult,
     ResourceLimit,
 )
+from vega_punk.rex import Rex
 from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.session_transfer import write_export
 from vega_punk.tui_changes import ChangesScreen
@@ -276,10 +278,17 @@ class TerminalApp(App[None]):
     }
     """
 
-    def __init__(self, controller: Controller) -> None:
+    def __init__(
+        self,
+        controller: Controller,
+        *,
+        rex: Rex | None = None,
+        session_id: str | None = None,
+    ) -> None:
         super().__init__()
         self.controller = controller
-        self.session_id: str | None = None
+        self.rex = rex
+        self.session_id = session_id
         self._snapshot: w.Snapshot | None = None
         self._options: tuple[tuple[str, str], ...] = ()
         self._notice = ""
@@ -350,10 +359,30 @@ class TerminalApp(App[None]):
             yield self._queue
         yield Footer()
 
+    def _write_terminal(self, frame: str) -> None:
+        if self._driver is not None:
+            self._driver.write(frame)
+
+    async def action_quit(self) -> None:
+        if self.rex is not None:
+            self.rex.quit(self._write_terminal)
+        await super().action_quit()
+
+    def on_unmount(self) -> None:
+        if self.rex is not None:
+            self.controller.on_run_update = None
+
+    @on(Driver.SignalResume)
+    def _refresh_rex(self) -> None:
+        if self.rex is not None:
+            self.rex.refresh(self._write_terminal, self.session_id)
+
     async def on_mount(self) -> None:
+        if self.rex is not None:
+            self.controller.on_run_update = self.rex.update
+            self.run_worker(self.rex.watch(self._write_terminal), name="program status")
         snapshots = await self.controller.snapshots()
         if snapshots:
-            self.session_id = snapshots[-1].session_id
             self._show(snapshots)
         else:
             await self.action_new_session()
@@ -372,6 +401,8 @@ class TerminalApp(App[None]):
         self.session_id = snapshot.session_id if snapshot is not None else None
         previous_id = self._snapshot.session_id if self._snapshot is not None else None
         switched = previous_id != self.session_id
+        if self.rex is not None and switched:
+            self.rex.select(self._write_terminal, self.session_id)
         options = tuple((s.title, s.session_id) for s in reversed(snapshots))
         options_changed = options != self._options
         if options_changed:
@@ -392,6 +423,8 @@ class TerminalApp(App[None]):
                 self.call_after_refresh(self._transcript.scroll_end, animate=False)
 
         storage_failed = self.controller.storage_status == "failed"
+        if storage_failed and self.rex is not None:
+            self.rex.storage_failed()
         active = snapshot is not None and snapshot.active_run_id is not None
         question = snapshot.question if snapshot is not None else None
         question_id = question.question_id if question is not None else None
@@ -773,8 +806,12 @@ async def run_terminal(
     model_config: ModelConfig | None = None,
     policy: WorkspacePolicy = WorkspacePolicy(),
     state_file: Path | None = None,
+    rex: Rex | None = None,
+    session_id: str | None = None,
 ) -> None:
     async with open_workspace(
         root, model_config=model_config, policy=policy, state_file=state_file
     ) as controller:
-        await TerminalApp(controller).run_async()
+        if session_id is not None and session_id not in controller.sessions:
+            raise ValueError("The selected session is unavailable in this workspace")
+        await TerminalApp(controller, rex=rex, session_id=session_id).run_async()

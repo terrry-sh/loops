@@ -11,6 +11,8 @@ from vega_punk.worktrees import Worktrees
 
 
 def main() -> None:
+    # Never let workspace processes or Git helpers inherit a terminal resume token.
+    resume_token = os.environ.pop("OSC7577_TOKEN", "")
     parser = ArgumentParser(prog="vega-punk", description="A minimal coding agent.")
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('vega-punk')}"
@@ -119,6 +121,20 @@ def main() -> None:
     tui_command = commands.add_parser(
         "tui", parents=[shared], help="Open the terminal frontend"
     )
+    tui_command.add_argument(
+        "--rex",
+        choices=("auto", "off", "status", "resume"),
+        default="auto",
+        help="Report status in Rex automatically, disable it, force status, or opt in to session restore",
+    )
+    tui_command.add_argument(
+        "--session-id", help="Select this saved session at startup"
+    )
+
+    commands.add_parser(
+        "rex-config",
+        help="Print a Rex resume trust rule for this directory and executable",
+    )
 
     worktree = commands.add_parser("worktree", help="Manage isolated Git workspaces")
     worktree.add_argument("action", choices=("create", "list", "status", "remove"))
@@ -129,6 +145,15 @@ def main() -> None:
     command: object = arguments.command
     if command is None:
         parser.print_help()
+        return
+
+    if command == "rex-config":
+        from vega_punk.rex import trust_rule
+
+        try:
+            print(trust_rule(Path(sys.argv[0]), Path.cwd()))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         return
 
     from vega_punk.anthropic import AnthropicConfig
@@ -221,6 +246,23 @@ def main() -> None:
         parser.error("--model requires --provider anthropic or copilot")
 
     try:
+        if command == "tui":
+            from vega_punk.rex import Rex
+            from vega_punk.tui import run_terminal
+
+            stdin_is_tty: bool = sys.stdin.isatty()
+            stdout_is_tty: bool = sys.stdout.isatty()
+            stderr_is_tty: bool = sys.stderr.isatty()
+            if not stdin_is_tty or not stdout_is_tty:
+                tui_command.error("an interactive terminal is required")
+            mode: str = arguments.rex
+            session_id: str | None = arguments.session_id
+            if ephemeral and (mode == "resume" or session_id is not None):
+                tui_command.error(
+                    "Selecting or resuming a session requires persistent storage"
+                )
+            rex = Rex.for_terminal(mode, resume_token, stderr_is_tty, Path(sys.argv[0]))
+
         with ExitStack() as stack:
             worktree_name: str | None = arguments.worktree
             if worktree_name is not None:
@@ -229,15 +271,14 @@ def main() -> None:
             if state_file is None and not ephemeral:
                 state_file = workspace_state_file(root, config)
             if command == "tui":
-                stdin_is_tty: bool = sys.stdin.isatty()
-                stdout_is_tty: bool = sys.stdout.isatty()
-                if not stdin_is_tty or not stdout_is_tty:
-                    tui_command.error("an interactive terminal is required")
-                from vega_punk.tui import run_terminal
-
                 asyncio.run(
                     run_terminal(
-                        root, model_config=config, policy=policy, state_file=state_file
+                        root,
+                        model_config=config,
+                        policy=policy,
+                        state_file=state_file,
+                        rex=rex,
+                        session_id=session_id,
                     )
                 )
             else:

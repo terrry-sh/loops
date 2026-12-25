@@ -33,6 +33,54 @@ Use **Queue next** or **Alt+Enter** to add a separate follow-up while the curren
 task is running. Follow-ups run in order after success. A stop, failure, or
 restart pauses unstarted follow-ups so you can resume or remove them.
 
+## Rex multiplexer
+
+Start `vega-punk tui` in a Rex pane. When `REX_BLOCK` is present, the TUI
+reports [program status](https://www.superlogical.com/rex/docs/build/program-status)
+over OSC 7501. Use `--rex off` to disable it or `--rex status` to force it
+in another compatible terminal. The web server sends no terminal reports.
+
+Each pane has one `vega-punk` record. A question in any session takes
+priority over running work. One active checklist supplies the percentage
+when its run is the only active one. Cancellation returns the pane to idle.
+The record excludes prompt text, tool output, session titles and error details.
+For a quick check from another pane, run `rex block ls` and then
+`rex block call -b BLOCK_ID program_status`.
+
+### Optional session restore
+
+Rex needs a [trust rule](https://www.superlogical.com/rex/docs/customize/resume-rules)
+before it will restart a program. Run the installed executable directly
+from a trusted launch directory. From the Loops checkout, print the rule with
+
+```sh
+.venv/bin/vega-punk rex-config
+```
+
+The rule names the executable and limits the launch directory. Review it
+before adding it to your local Rex `init.lua`. Keep the generated paths
+private. Run `rex config check` and `rex config reload`, then launch from
+the same directory with
+
+```sh
+.venv/bin/vega-punk tui --rex resume --no-edits --no-commands
+```
+
+With session restore enabled, Rex provides the OSC 7577 token. Vega-punk
+uses it to authenticate the [resume command](https://www.superlogical.com/rex/docs/build/program-resume)
+and removes it from the environment before launching any tools. Selecting
+another session updates the record. **Ctrl+Q** clears it. A restart reopens
+the saved conversation. Interrupted work stays stopped.
+
+Rex can store the launch directory, executable path, session ID and allowed
+CLI flags locally, including worktree, model, state file and tool permissions.
+Keep credentials in the environment. The restored shell must supply the same
+provider credentials and environment settings. Pass `--model` explicitly
+to pin a model. Restore requires persistent storage and cannot be combined
+with `--ephemeral`. If Rex opens a shell instead, inspect
+`rex block call -b BLOCK_ID program_resume_records` while the TUI is running
+and check `untrusted_reason`. Keep that output private too.
+
 ## Isolated Git worktrees
 
 Start each task in a separate frontend process. Use a distinct port for
