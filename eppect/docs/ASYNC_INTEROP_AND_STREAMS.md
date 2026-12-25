@@ -70,3 +70,23 @@ and [pull-based stream model](https://effect.website/docs/v4/stream/operations)
 are the behavioral references. This Channel API covers reusable stream stages.
 The broader Effect TS Channel API also models independent upstream and
 downstream input, output and completion channels.
+
+## Stateful transformations
+
+`changes()` skips consecutive equal values, including across chunk boundaries.
+`changes_with(equivalent)` calls the predicate with the current value and the
+last value emitted. Use immutable snapshots when retaining prior values.
+
+`map_accum(initial, step)` calls the initial state factory once per open stream.
+Each step returns the next state and a finite iterable of outputs. Empty
+iterables skip emission. A whole input chunk is processed before delivery.
+
+```python
+counts = ep.Stream.from_iterable([2, 0, 3], chunk_size=1)
+totals = counts.map_accum(lambda: 0, lambda n, x: (n + x, (n + x,)))
+assert ep.run_sync(totals.changes().run_collect()) == [2, 5]
+```
+
+The comparison order and state transitions follow Effect TS `changesWith`
+and `mapAccum` at revision `ca5495d5670a1a870b9bfc1cf25c9460d181016a`.
+Eppect uses Python equality and supports the per-element form of `mapAccum`.

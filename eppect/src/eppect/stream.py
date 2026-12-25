@@ -1,7 +1,6 @@
 """Lazy scoped streams with chunked pulls and bounded concurrent stages."""
 
 # Explicit variance is part of the public requirement contract.
-# ruff: noqa: UP046
 from __future__ import annotations
 
 from collections import deque
@@ -105,6 +104,57 @@ class Stream(Generic[A_co, E_co, R_co]):
             )
 
         return Stream(self._open.map(build))
+
+    def map_accum[S, B](
+        self,
+        initial: Callable[[], S],
+        step: Callable[[S, A_co], tuple[S, Iterable[B]]],
+    ) -> Stream[B, E_co, R_co]:
+        """Thread fresh state through a run, emitting zero or more values per input."""
+
+        def build(pull: Pull[A_co, E_co, R_co]) -> Pull[B, E_co, R_co]:
+            state = initial()
+
+            def process(chunk: tuple[A_co, ...] | None) -> Pull[B, E_co, R_co]:
+                nonlocal state
+                if chunk is None:
+                    return effect_succeed(None)
+                output: list[B] = []
+                for value in chunk:
+                    state, items = step(state, value)
+                    output.extend(items)
+                return (
+                    effect_succeed(tuple(output)) if output else effect_suspend(next_)
+                )
+
+            def next_() -> Pull[B, E_co, R_co]:
+                return pull.flat_map(process)
+
+            return effect_suspend(next_)
+
+        return Stream(self._open.map(build))
+
+    def changes_with(
+        self, equivalent: Callable[[A_co, A_co], bool]
+    ) -> Stream[A_co, E_co, R_co]:
+        """Skip values equivalent to the last emission, comparing current first."""
+
+        def initial() -> tuple[A_co, ...]:
+            return ()
+
+        def step(
+            previous: tuple[A_co, ...], value: A_co
+        ) -> tuple[tuple[A_co, ...], tuple[A_co, ...]]:
+            if previous and equivalent(value, previous[0]):
+                return previous, ()
+            current = (value,)
+            return current, current
+
+        return self.map_accum(initial, step)
+
+    def changes(self) -> Stream[A_co, E_co, R_co]:
+        """Emit the first value and each subsequent change under Python equality."""
+        return self.changes_with(lambda current, previous: current == previous)
 
     def filter(self, predicate: Callable[[A_co], bool]) -> Stream[A_co, E_co, R_co]:
         def build(pull: Pull[A_co, E_co, R_co]) -> Pull[A_co, E_co, R_co]:
