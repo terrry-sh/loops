@@ -4,9 +4,6 @@ import type {Snapshot, Summary} from "./protocol.ts";
 interface SessionApi { rpc(method: string, params: object): Promise<unknown> }
 export type DeleteTarget = Pick<Snapshot, "session_id" | "seq" | "active_run_id">;
 
-export function supportsSessionDelete(initialized: unknown): boolean {
-  return array(record(initialized).extensions).map(text).includes("vega.session_delete");
-}
 export async function listSessions(api: SessionApi): Promise<Summary[]> {
   const sessions = new Map<string, Summary>();
   let cursor: string | null = null;
@@ -17,7 +14,7 @@ export async function listSessions(api: SessionApi): Promise<Summary[]> {
     for (const value of rows) {
       const row = record(value), session_id = text(row.session_id);
       if (!session_id || sessions.has(session_id)) throw new Error("Invalid or duplicate session ID");
-      sessions.set(session_id, {session_id, title: text(row.title)});
+      sessions.set(session_id, {session_id, title: text(row.title), active: row.active_run_id != null});
     }
     cursor = page.next_cursor === null ? null : text(page.next_cursor);
     if (cursor !== null && (rows.length === 0 || cursor !== record(rows.at(-1)).session_id))

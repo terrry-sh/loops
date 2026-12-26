@@ -67,7 +67,7 @@ security sandbox against concurrent filesystem changes.
 
 ## Deliberate limits
 
-The [local Astro controller](local-web.md) adds HTTP/SSE and
+The [local web controller](local-web.md) adds HTTP/SSE and
 [saved sessions with paged run history](session-persistence.md).
 The [Anthropic adapter](anthropic.md) adds complete and streamed text/client-tool responses.
 See [streaming semantics](streaming.md) for partial-message behavior.

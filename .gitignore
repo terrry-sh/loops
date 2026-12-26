@@ -225,6 +225,7 @@ __marimo__/
 # Vega-punk browser build
 node_modules/
 .astro/
+vega-punk/web/test-results/
 
 # Local environment overrides
 .env.*

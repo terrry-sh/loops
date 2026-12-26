@@ -117,7 +117,7 @@ def main() -> None:
         help="Print the local link without opening a browser",
     )
     serve_command = commands.add_parser(
-        "serve", parents=[shared], help="Host the local Astro controller"
+        "serve", parents=[shared], help="Host the local web controller"
     )
     serve_command.add_argument("--web-dist", type=Path, default=Path("web/dist"))
     serve_command.add_argument("--port", type=int, default=7440)

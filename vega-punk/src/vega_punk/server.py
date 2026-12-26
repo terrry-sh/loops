@@ -1,4 +1,4 @@
-"""Loopback-only HTTP/SSE adapter and static Astro hosting."""
+"""Loopback-only HTTP/SSE adapter and static web hosting."""
 
 import asyncio
 import secrets
@@ -241,7 +241,7 @@ async def serve(
     state_file: Path | None = None,
 ) -> None:
     if not (static_dir / "index.html").is_file():
-        raise ValueError("Astro build missing; run 'just web-build' first")
+        raise ValueError("Web build missing; run 'just web-build' first")
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
     if companion_port is not None and (

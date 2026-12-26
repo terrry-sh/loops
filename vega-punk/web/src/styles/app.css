@@ -1,901 +1,249 @@
-:root{
-  font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  color:#30372a;
-  background:#fafbf8;
-  font-synthesis:none;
-  --line:#e5e8df;
-  --muted:#909783;
-  --panel:#f3f5ee}
-  *{
-    box-sizing:border-box}
-    body{
-      margin:0;
-      font-size:14px}
-      button,input,textarea{
-        font:inherit;
-        color:inherit}
-        button{
-          cursor:pointer}
-          button:disabled{
-            opacity:.4;
-            cursor:not-allowed}
-            [hidden]{
-              display:none!important}
-              button:focus-visible,input:focus-visible,a:focus-visible{
-                outline:2px solid #7d9463;
-                outline-offset:4px}
-                .workspace{
-                  display:grid;
-                  grid-template-columns:226px minmax(380px,1fr) 278px;
-                  min-height:100dvh}
-                  .sidebar{
-                    display:flex;
-                    flex-direction:column;
-                    padding:30px 18px 20px;
-                    background:var(--panel);
-                    border-right:1px solid var(--line)}
-                    .wordmark{
-                      display:flex;
-                      align-items:center;
-                      gap:9px;
-                      padding:0 12px 32px;
-                      text-decoration:none;
-                      color:#405331;
-                      font-size:28px;
-                      font-weight:650;
-                      letter-spacing:-1.8px}
-                      .wordmark svg{
-                        width:25px;
-                        height:25px}
-                        .wordmark>span{
-                          font-size:8px;
-                          letter-spacing:1.3px;
-                          border:1px solid #d2d9c8;
-                          padding:4px 5px;
-                          border-radius:4px;
-                          color:#839171;
-                          margin-left:4px}
-                          .new-session{
-                            display:flex;
-                            gap:11px;
-                            align-items:center;
-                            background:white;
-                            border:1px solid #dce2d3;
-                            border-radius:7px;
-                            padding:10px 12px;
-                            text-align:left;
-                            font-size:12px;
-                            box-shadow:0 1px 2px #30491a05}
-                            .new-session>span{
-                              font-size:20px;
-                              color:#7c8d68}
-                              .section-label{
-                                font-size:9px;
-                                font-weight:600;
-                                letter-spacing:1.4px;
-                                color:#929c85;
-                                margin:30px 12px 12px}
-                                .workspace-name{
-                                  padding:5px 12px;
-                                  font-size:12px;
-                                  display:flex;
-                                  align-items:center;
-                                  gap:10px;
-                                  overflow-wrap:anywhere}
-                                  .folder-icon{
-                                    font-size:23px;
-                                    color:#889b72}
-                                    .session-button{
-                                      display:block;
-                                      text-align:left;
-                                      border:0;
-                                      border-radius:6px;
-                                      width:100%;
-                                      background:none;
-                                      padding:11px 12px;
-                                      font-size:12px;
-                                      overflow:hidden;
-                                      text-overflow:ellipsis;
-                                      white-space:nowrap;
-                                      color:#8b947e;
-                                      margin-bottom:4px}
-                                      .session-button.selected{
-                                        background:#e6ecdc;
-                                        color:#465b35}
-                                        .session-button:before{
-                                          content:"◌";
-                                          margin-right:9px;
-                                          color:#8a9d75}
-                                          #sessions{
-                                            max-height:55vh;
-                                            overflow:auto}
-                                            .sidebar-bottom{
-                                              margin-top:auto;
-                                              padding:25px 9px 0;
-                                              display:flex;
-                                              gap:7px;
-                                              align-items:center;
-                                              font-size:10px;
-                                              color:var(--muted)}
-                                              .sidebar-bottom button{
-                                                border:0;
-                                                background:none;
-                                                font-size:18px;
-                                                margin-left:auto;
-                                                color:#929f83}
-                                                .status-dot{
-                                                  width:6px;
-                                                  height:6px;
-                                                  display:inline-block;
-                                                  flex-shrink:0;
-                                                  background:#8a9e73;
-                                                  border-radius:50%}
-                                                  .status-dot.offline{
-                                                    background:#c7a56c}
-                                                    main{
-                                                      min-width:0;
-                                                      display:flex;
-                                                      flex-direction:column;
-                                                      min-height:100dvh}
-                                                      .topbar{
-                                                        height:69px;
-                                                        border-bottom:1px solid var(--line);
-                                                        display:flex;
-                                                        justify-content:space-between;
-                                                        align-items:center;
-                                                        padding:0 34px;
-                                                        gap:16px}
-                                                        .breadcrumb{
-                                                          display:flex;
-                                                          gap:10px;
-                                                          min-width:0;
-                                                          font-size:11px;
-                                                          color:#9ba38f}
-                                                          .breadcrumb strong{
-                                                            font-weight:450;
-                                                            color:#6a765b;
-                                                            overflow:hidden;
-                                                            text-overflow:ellipsis;
-                                                            white-space:nowrap;
-                                                            max-width:230px}
-                                                            .breadcrumb>span{
-                                                              color:#c5cdbc}
-                                                              .backend-tag{
-                                                                font-size:10px;
-                                                                color:#879975;
-                                                                display:flex;
-                                                                gap:7px;
-                                                                align-items:center;
-                                                                white-space:nowrap}
-                                                                .session-toolbar{
-                                                                  padding:42px 48px 14px;
-                                                                  display:flex;
-                                                                  align-items:flex-start;
-                                                                  justify-content:space-between;
-                                                                  gap:15px}
-                                                                  .eyebrow{
-                                                                    font-size:9px;
-                                                                    letter-spacing:1.8px;
-                                                                    color:#9aa98a;
-                                                                    font-weight:600}
-                                                                    h1{
-                                                                      font-size:29px;
-                                                                      line-height:1.22;
-                                                                      font-weight:480;
-                                                                      letter-spacing:-.9px;
-                                                                      margin:11px 0 0;
-                                                                      color:#495a3b}
-                                                                      .run-status{
-                                                                        font-size:10px;
-                                                                        border:1px solid var(--line);
-                                                                        border-radius:20px;
-                                                                        padding:5px 10px;
-                                                                        color:#9aa58b;
-                                                                        white-space:nowrap;
-                                                                        margin-top:3px}
-                                                                        .run-status[data-active=true]{
-                                                                          background:#edf5e5;
-                                                                          color:#6d8f4b;
-                                                                          border-color:#dae7cb}
-                                                                          #conversation{
-                                                                            padding:0 48px 28px;
-                                                                            flex:1;
-                                                                            min-height:280px}
-                                                                            .empty-state{
-                                                                              text-align:center;
-                                                                              padding:62px 0 35px}
-                                                                              .orbit{
-                                                                                width:48px;
-                                                                                height:48px;
-                                                                                border:1px solid #dde5d4;
-                                                                                background:linear-gradient(145deg,#f7f9f1,#edf2e5);
-                                                                                display:grid;
-                                                                                place-items:center;
-                                                                                margin:0 auto 22px;
-                                                                                border-radius:14px;
-                                                                                transform:rotate(-8deg)}
-                                                                                .orbit span{
-                                                                                  color:#8b9f72;
-                                                                                  font-size:27px;
-                                                                                  transform:rotate(8deg)}
-                                                                                  h2{
-                                                                                    font-size:18px;
-                                                                                    font-weight:500;
-                                                                                    letter-spacing:-.4px}
-                                                                                    .empty-state h2{
-                                                                                      color:#61734f;
-                                                                                      margin:0 0 12px}
-                                                                                      .empty-state p{
-                                                                                        font-size:12px;
-                                                                                        color:#a0aa91;
-                                                                                        line-height:1.85}
-                                                                                        .suggestions{
-                                                                                          display:grid;
-                                                                                          grid-template-columns:1fr 1fr;
-                                                                                          gap:12px;
-                                                                                          max-width:440px;
-                                                                                          margin:30px auto 0}
-                                                                                          .suggestions button{
-                                                                                            display:grid;
-                                                                                            gap:7px;
-                                                                                            text-align:left;
-                                                                                            border:1px solid #e2e7da;
-                                                                                            background:white;
-                                                                                            border-radius:8px;
-                                                                                            padding:14px 16px;
-                                                                                            transition:background .15s}
-                                                                                            .suggestions button:hover{
-                                                                                              background:#f1f6e9}
-                                                                                              .suggestions button>span{
-                                                                                                font-size:17px;
-                                                                                                color:#99ac7d}
-                                                                                                .suggestions strong{
-                                                                                                  font-size:11px;
-                                                                                                  font-weight:500}
-                                                                                                  .suggestions small{
-                                                                                                    font-size:10px;
-                                                                                                    color:#a7af9a}
-                                                                                                    #messages{
-                                                                                                      max-width:750px;
-                                                                                                      margin:auto}
-                                                                                                      .message{
-                                                                                                        margin:24px 0 30px;
-                                                                                                        min-width:0}
-                                                                                                        .message-label{
-                                                                                                          display:flex;
-                                                                                                          align-items:center;
-                                                                                                          gap:8px;
-                                                                                                          font-size:10px;
-                                                                                                          color:#7e8e6a;
-                                                                                                          margin-bottom:10px;
-                                                                                                          font-weight:600}
-                                                                                                          .avatar{
-                                                                                                            display:grid;
-                                                                                                            place-items:center;
-                                                                                                            width:23px;
-                                                                                                            height:23px;
-                                                                                                            background:#eaf0e1;
-                                                                                                            border-radius:6px;
-                                                                                                            color:#829969;
-                                                                                                            font-size:13px}
-                                                                                                            .user .avatar{
-                                                                                                              background:#edece7;
-                                                                                                              color:#969c8d}
-                                                                                                              .message-content{
-                                                                                                                margin-left:31px;
-                                                                                                                white-space:pre-wrap;
-                                                                                                                font-size:12px;
-                                                                                                                line-height:1.85;
-                                                                                                                overflow-wrap:anywhere}
-                                                                                                                .tool-card{
-                                                                                                                  margin:14px 0 0 31px;
-                                                                                                                  border:1px solid #dfe5d7;
-                                                                                                                  background:#f6f8f2;
-                                                                                                                  border-radius:8px;
-                                                                                                                  font-size:11px}
-                                                                                                                  .tool-card summary{
-                                                                                                                    padding:12px 14px;
-                                                                                                                    cursor:pointer;
-                                                                                                                    display:flex;
-                                                                                                                    align-items:center;
-                                                                                                                    gap:8px}
-                                                                                                                    .tool-card summary>span:last-child{
-                                                                                                                      margin-left:auto;
-                                                                                                                      color:#9baa89;
-                                                                                                                      font-size:9px}
-                                                                                                                      .tool-card pre{
-                                                                                                                        max-height:260px;
-                                                                                                                        overflow:auto;
-                                                                                                                        padding:14px;
-                                                                                                                        margin:0;
-                                                                                                                        border-top:1px solid #e3e9db;
-                                                                                                                        font-size:11px;
-                                                                                                                        line-height:1.7;
-                                                                                                                        white-space:pre-wrap;
-                                                                                                                        overflow-wrap:anywhere;
-                                                                                                                        color:#7b8a68}
-                                                                                                                        .composer-region{
-                                                                                                                          position:sticky;
-                                                                                                                          bottom:0;
-                                                                                                                          padding:18px 38px 16px;
-                                                                                                                          background:linear-gradient(transparent,#fafbf8 20%)}
-                                                                                                                          #prompt-form{
-                                                                                                                            border:1px solid #dce3d1;
-                                                                                                                            border-radius:11px;
-                                                                                                                            background:#fff;
-                                                                                                                            box-shadow:0 3px 16px #2b411009;
-                                                                                                                            overflow:hidden}
-                                                                                                                            textarea{
-                                                                                                                              display:block;
-                                                                                                                              border:0;
-                                                                                                                              resize:vertical;
-                                                                                                                              background:transparent;
-                                                                                                                              width:100%;
-                                                                                                                              min-height:86px;
-                                                                                                                              max-height:240px;
-                                                                                                                              padding:19px 20px 10px;
-                                                                                                                              font-size:12px;
-                                                                                                                              line-height:1.8}
-                                                                                                                              textarea::placeholder{
-                                                                                                                                color:#acb49d}
-                                                                                                                                textarea:focus{
-                                                                                                                                  outline:0}
-                                                                                                                                  .composer-bottom{
-                                                                                                                                    padding:12px 14px 13px;
-                                                                                                                                    display:flex;
-                                                                                                                                    justify-content:space-between;
-                                                                                                                                    align-items:center;
-                                                                                                                                    gap:10px}
-                                                                                                                                    .model-label{
-                                                                                                                                      display:flex;
-                                                                                                                                      align-items:center;
-                                                                                                                                      gap:6px;
-                                                                                                                                      font-size:10px;
-                                                                                                                                      color:#939f82}
-                                                                                                                                      .model-icon{
-                                                                                                                                        font-size:14px;
-                                                                                                                                        color:#9eb184}
-                                                                                                                                        .demo-badge{
-                                                                                                                                          font-size:7px;
-                                                                                                                                          letter-spacing:.7px;
-                                                                                                                                          background:#f0f3eb;
-                                                                                                                                          color:#a9b598;
-                                                                                                                                          border-radius:3px;
-                                                                                                                                          padding:3px 4px}
-                                                                                                                                          .composer-actions{
-                                                                                                                                            display:flex;
-                                                                                                                                            align-items:center;
-                                                                                                                                            gap:11px}
-                                                                                                                                            .keyboard-hint{
-                                                                                                                                              font-size:9px;
-                                                                                                                                              color:#b8c1a9}
-                                                                                                                                              #send{
-                                                                                                                                                display:flex;
-                                                                                                                                                gap:13px;
-                                                                                                                                                align-items:center;
-                                                                                                                                                background:#647e4c;
-                                                                                                                                                color:#fff;
-                                                                                                                                                border:0;
-                                                                                                                                                border-radius:6px;
-                                                                                                                                                padding:8px 12px;
-                                                                                                                                                font-size:10px}
-                                                                                                                                                #send:hover:enabled{
-                                                                                                                                                  background:#51683d}
-                                                                                                                                                  #send>span:last-child{
-                                                                                                                                                    font-size:15px;
-                                                                                                                                                    line-height:10px}
-                                                                                                                                                    .cancel-button{
-                                                                                                                                                      border:1px solid #e7d9c7;
-                                                                                                                                                      border-radius:6px;
-                                                                                                                                                      background:#fcf9f4;
-                                                                                                                                                      padding:7px 10px;
-                                                                                                                                                      font-size:10px;
-                                                                                                                                                      color:#aa9068}
-                                                                                                                                                      .composer-note{
-                                                                                                                                                        text-align:center;
-                                                                                                                                                        color:#acb79d;
-                                                                                                                                                        font-size:9px;
-                                                                                                                                                        line-height:1.6;
-                                                                                                                                                        margin:11px 0 0}
-                                                                                                                                                        .task-context{
-                                                                                                                                                          margin:0 18px;
-                                                                                                                                                          border-bottom:1px solid #edf0e6}
-                                                                                                                                                          .task-context summary{
-                                                                                                                                                            font-size:10px;
-                                                                                                                                                            color:#a0ae8c;
-                                                                                                                                                            cursor:pointer;
-                                                                                                                                                            padding:5px 0 10px}
-                                                                                                                                                            .task-context summary>span{
-                                                                                                                                                              font-size:9px;
-                                                                                                                                                              opacity:.65;
-                                                                                                                                                              margin-left:4px}
-                                                                                                                                                              .context-fields{
-                                                                                                                                                                display:grid;
-                                                                                                                                                                grid-template-columns:1fr 1.4fr;
-                                                                                                                                                                gap:10px;
-                                                                                                                                                                padding-bottom:12px}
-                                                                                                                                                                .context-fields label{
-                                                                                                                                                                  display:grid;
-                                                                                                                                                                  gap:5px;
-                                                                                                                                                                  font-size:9px;
-                                                                                                                                                                  color:#9daa8c}
-                                                                                                                                                                  .context-fields input{
-                                                                                                                                                                    width:100%;
-                                                                                                                                                                    min-width:0;
-                                                                                                                                                                    border:1px solid #e1e7d8;
-                                                                                                                                                                    border-radius:5px;
-                                                                                                                                                                    padding:7px;
-                                                                                                                                                                    font-size:10px;
-                                                                                                                                                                    background:#f9fbf6}
-                                                                                                                                                                    .activity-panel{
-                                                                                                                                                                      border-left:1px solid var(--line);
-                                                                                                                                                                      background:#f7f9f3;
-                                                                                                                                                                      display:flex;
-                                                                                                                                                                      flex-direction:column;
-                                                                                                                                                                      padding:0 20px 23px;
-                                                                                                                                                                      min-width:0}
-                                                                                                                                                                      .activity-heading{
-                                                                                                                                                                        height:69px;
-                                                                                                                                                                        display:flex;
-                                                                                                                                                                        align-items:center;
-                                                                                                                                                                        justify-content:space-between;
-                                                                                                                                                                        border-bottom:1px solid var(--line)}
-                                                                                                                                                                        .activity-heading h2{
-                                                                                                                                                                          font-size:12px;
-                                                                                                                                                                          letter-spacing:0;
-                                                                                                                                                                          margin:0;
-                                                                                                                                                                          color:#697e55}
-                                                                                                                                                                          .activity-heading>span{
-                                                                                                                                                                            font-size:9px;
-                                                                                                                                                                            color:#a3b18f}
-                                                                                                                                                                            .activity-intro{
-                                                                                                                                                                              display:flex;
-                                                                                                                                                                              gap:11px;
-                                                                                                                                                                              align-items:flex-start;
-                                                                                                                                                                              padding:26px 2px}
-                                                                                                                                                                              .tiny-star{
-                                                                                                                                                                                font-size:16px;
-                                                                                                                                                                                color:#b0bf98}
-                                                                                                                                                                                .activity-intro strong{
-                                                                                                                                                                                  font-size:11px;
-                                                                                                                                                                                  font-weight:500;
-                                                                                                                                                                                  color:#8ea176}
-                                                                                                                                                                                  .activity-intro p{
-                                                                                                                                                                                    font-size:10px;
-                                                                                                                                                                                    color:#acb99b;
-                                                                                                                                                                                    line-height:1.8;
-                                                                                                                                                                                    margin:7px 0 0}
-                                                                                                                                                                                    .runtime-info{
-                                                                                                                                                                                      margin-top:auto;
-                                                                                                                                                                                      padding-top:30px}
-                                                                                                                                                                                      .runtime-info>.section-label{
-                                                                                                                                                                                        margin:0}
-                                                                                                                                                                                        .runtime-info dl{
-                                                                                                                                                                                          display:grid;
-                                                                                                                                                                                          gap:13px;
-                                                                                                                                                                                          margin:18px 0 24px}
-                                                                                                                                                                                          .runtime-info dl>div{
-                                                                                                                                                                                            display:flex;
-                                                                                                                                                                                            justify-content:space-between;
-                                                                                                                                                                                            font-size:10px}
-                                                                                                                                                                                            .runtime-info dt{
-                                                                                                                                                                                              color:#a5b494}
-                                                                                                                                                                                              .runtime-info dd{
-                                                                                                                                                                                                margin:0;
-                                                                                                                                                                                                color:#899e72}
-                                                                                                                                                                                                .local-note{
-                                                                                                                                                                                                  border-top:1px solid #e2e8d9;
-                                                                                                                                                                                                  padding-top:17px;
-                                                                                                                                                                                                  font-size:9px;
-                                                                                                                                                                                                  line-height:1.8;
-                                                                                                                                                                                                  color:#b0bd9e}
-                                                                                                                                                                                                  #activity{
-                                                                                                                                                                                                    list-style:none;
-                                                                                                                                                                                                    margin:0;
-                                                                                                                                                                                                    padding:0;
-                                                                                                                                                                                                    max-height:55vh;
-                                                                                                                                                                                                    overflow:auto}
-                                                                                                                                                                                                    #activity li{
-                                                                                                                                                                                                      position:relative;
-                                                                                                                                                                                                      border-left:1px solid #dce4d1;
-                                                                                                                                                                                                      margin:0 0 0 6px;
-                                                                                                                                                                                                      padding:0 0 20px 17px;
-                                                                                                                                                                                                      font-size:10px;
-                                                                                                                                                                                                      color:#8ea578;
-                                                                                                                                                                                                      line-height:1.7}
-                                                                                                                                                                                                      #activity li:before{
-                                                                                                                                                                                                        content:"";
-                                                                                                                                                                                                        position:absolute;
-                                                                                                                                                                                                        width:5px;
-                                                                                                                                                                                                        height:5px;
-                                                                                                                                                                                                        background:#a6bc8c;
-                                                                                                                                                                                                        border-radius:50%;
-                                                                                                                                                                                                        left:-3px;
-                                                                                                                                                                                                        top:6px}
-                                                                                                                                                                                                        #activity small{
-                                                                                                                                                                                                          display:block;
-                                                                                                                                                                                                          font-size:9px;
-                                                                                                                                                                                                          color:#b5c4a4}
-                                                                                                                                                                                                          .activity-panel:has(#activity:not(:empty)) .activity-intro{
-                                                                                                                                                                                                            display:none}
-                                                                                                                                                                                                            .activity-panel:has(#activity:not(:empty)) #activity{
-                                                                                                                                                                                                              padding-top:28px}
-                                                                                                                                                                                                              #notice{
-                                                                                                                                                                                                                margin:14px 38px 0;
-                                                                                                                                                                                                                border:1px solid #e5d9ba;
-                                                                                                                                                                                                                background:#fbf7e9;
-                                                                                                                                                                                                                color:#a18a58;
-                                                                                                                                                                                                                padding:12px 16px;
-                                                                                                                                                                                                                border-radius:7px;
-                                                                                                                                                                                                                font-size:11px;
-                                                                                                                                                                                                                line-height:1.7}
-                                                                                                                                                                                                                dialog{
-                                                                                                                                                                                                                  width:min(420px,calc(100vw - 36px));
-                                                                                                                                                                                                                  border:1px solid #d9e0d0;
-                                                                                                                                                                                                                  border-radius:15px;
-                                                                                                                                                                                                                  padding:32px;
-                                                                                                                                                                                                                  background:#fafbf7;
-                                                                                                                                                                                                                  color:#536b3e;
-                                                                                                                                                                                                                  box-shadow:0 20px 120px #25331825}
-                                                                                                                                                                                                                  dialog::backdrop{
-                                                                                                                                                                                                                    background:#26331b30;
-                                                                                                                                                                                                                    backdrop-filter:blur(5px)}
-                                                                                                                                                                                                                    dialog h2{
-                                                                                                                                                                                                                      margin-top:12px;
-                                                                                                                                                                                                                      font-size:23px}
-                                                                                                                                                                                                                      dialog p{
-                                                                                                                                                                                                                        font-size:12px;
-                                                                                                                                                                                                                        color:#9eaf8a;
-                                                                                                                                                                                                                        line-height:1.8}
-                                                                                                                                                                                                                        dialog label{
-                                                                                                                                                                                                                          display:block;
-                                                                                                                                                                                                                          font-size:11px;
-                                                                                                                                                                                                                          margin:22px 0 8px}
-                                                                                                                                                                                                                          dialog input{
-                                                                                                                                                                                                                            width:100%;
-                                                                                                                                                                                                                            border:1px solid #dce3d3;
-                                                                                                                                                                                                                            border-radius:6px;
-                                                                                                                                                                                                                            background:white;
-                                                                                                                                                                                                                            padding:10px}
-                                                                                                                                                                                                                            dialog button{
-                                                                                                                                                                                                                              display:flex;
-                                                                                                                                                                                                                              justify-content:space-between;
-                                                                                                                                                                                                                              width:100%;
-                                                                                                                                                                                                                              border:0;
-                                                                                                                                                                                                                              background:#647e4c;
-                                                                                                                                                                                                                              color:#fff;
-                                                                                                                                                                                                                              padding:11px 14px;
-                                                                                                                                                                                                                              border-radius:6px;
-                                                                                                                                                                                                                              font-size:12px}
-                                                                                                                                                                                                                              #connect-error{
-                                                                                                                                                                                                                                color:#b58a69}
-                                                                                                                                                                                                                                .sr-only{
-                                                                                                                                                                                                                                  position:absolute;
-                                                                                                                                                                                                                                  width:1px;
-                                                                                                                                                                                                                                  height:1px;
-                                                                                                                                                                                                                                  margin:-1px;
-                                                                                                                                                                                                                                  overflow:hidden;
-                                                                                                                                                                                                                                  clip:rect(0,0,0,0)}
-                                                                                                                                                                                                                                  @media(min-width:1600px){
-                                                                                                                                                                                                                                    .workspace{
-                                                                                                                                                                                                                                      grid-template-columns:250px minmax(500px,1fr) 300px}
-                                                                                                                                                                                                                                      .session-toolbar{
-                                                                                                                                                                                                                                        padding-top:55px}
-                                                                                                                                                                                                                                        #conversation{
-                                                                                                                                                                                                                                          padding-top:35px}
-                                                                                                                                                                                                                                          .composer-region{
-                                                                                                                                                                                                                                            padding-left:70px;
-                                                                                                                                                                                                                                            padding-right:70px}
-                                                                                                                                                                                                                                          }
-                                                                                                                                                                                                                                          @media(max-width:1150px){
-                                                                                                                                                                                                                                            .workspace{
-                                                                                                                                                                                                                                              grid-template-columns:195px minmax(350px,1fr)}
-                                                                                                                                                                                                                                              .activity-panel{
-                                                                                                                                                                                                                                                display:none}
-                                                                                                                                                                                                                                                .session-toolbar{
-                                                                                                                                                                                                                                                  padding:35px 35px 14px}
-                                                                                                                                                                                                                                                  #conversation{
-                                                                                                                                                                                                                                                    padding-left:35px;
-                                                                                                                                                                                                                                                    padding-right:35px}
-                                                                                                                                                                                                                                                  }
-                                                                                                                                                                                                                                                  @media(max-width:700px){
-                                                                                                                                                                                                                                                    .workspace{
-                                                                                                                                                                                                                                                      grid-template-columns:1fr}
-                                                                                                                                                                                                                                                      .sidebar{
-                                                                                                                                                                                                                                                        padding:12px 16px;
-                                                                                                                                                                                                                                                        flex-direction:row;
-                                                                                                                                                                                                                                                        align-items:center;
-                                                                                                                                                                                                                                                        border-right:0;
-                                                                                                                                                                                                                                                        border-bottom:1px solid var(--line);
-                                                                                                                                                                                                                                                        gap:12px}
-                                                                                                                                                                                                                                                        .wordmark{
-                                                                                                                                                                                                                                                          font-size:22px;
-                                                                                                                                                                                                                                                          padding:0;
-                                                                                                                                                                                                                                                          margin-right:auto;
-                                                                                                                                                                                                                                                          gap:6px}
-                                                                                                                                                                                                                                                          .wordmark svg{
-                                                                                                                                                                                                                                                            width:20px;
-                                                                                                                                                                                                                                                            height:20px}
-                                                                                                                                                                                                                                                            .wordmark>span,.sidebar>.section-label,.workspace-name,#sessions,.sidebar-bottom{
-                                                                                                                                                                                                                                                              display:none}
-                                                                                                                                                                                                                                                              .new-session{
-                                                                                                                                                                                                                                                                padding:7px 10px;
-                                                                                                                                                                                                                                                                font-size:10px}
-                                                                                                                                                                                                                                                                .new-session>span{
-                                                                                                                                                                                                                                                                  font-size:15px}
-                                                                                                                                                                                                                                                                  .topbar{
-                                                                                                                                                                                                                                                                    height:47px;
-                                                                                                                                                                                                                                                                    padding:0 20px}
-                                                                                                                                                                                                                                                                    .backend-tag{
-                                                                                                                                                                                                                                                                      font-size:9px}
-                                                                                                                                                                                                                                                                      .session-toolbar{
-                                                                                                                                                                                                                                                                        padding:28px 22px 12px}
-                                                                                                                                                                                                                                                                        h1{
-                                                                                                                                                                                                                                                                          font-size:25px}
-                                                                                                                                                                                                                                                                          main{
-                                                                                                                                                                                                                                                                            min-height:calc(100dvh - 58px)}
-                                                                                                                                                                                                                                                                            #conversation{
-                                                                                                                                                                                                                                                                              padding:0 22px 16px;
-                                                                                                                                                                                                                                                                              min-height:230px}
-                                                                                                                                                                                                                                                                              .empty-state{
-                                                                                                                                                                                                                                                                                padding:33px 0 15px}
-                                                                                                                                                                                                                                                                                .suggestions{
-                                                                                                                                                                                                                                                                                  gap:8px;
-                                                                                                                                                                                                                                                                                  margin-top:24px}
-                                                                                                                                                                                                                                                                                  .suggestions button{
-                                                                                                                                                                                                                                                                                    padding:12px}
-                                                                                                                                                                                                                                                                                    .suggestions strong{
-                                                                                                                                                                                                                                                                                      font-size:10px}
-                                                                                                                                                                                                                                                                                      .suggestions small{
-                                                                                                                                                                                                                                                                                        font-size:9px}
-                                                                                                                                                                                                                                                                                        .composer-region{
-                                                                                                                                                                                                                                                                                          padding:12px 12px 13px}
-                                                                                                                                                                                                                                                                                          .keyboard-hint{
-                                                                                                                                                                                                                                                                                            display:none}
-                                                                                                                                                                                                                                                                                            .model-label{
-                                                                                                                                                                                                                                                                                              font-size:9px}
-                                                                                                                                                                                                                                                                                              .composer-bottom{
-                                                                                                                                                                                                                                                                                                padding:12px 10px}
-                                                                                                                                                                                                                                                                                                .context-fields{
-                                                                                                                                                                                                                                                                                                  grid-template-columns:1fr}
-                                                                                                                                                                                                                                                                                                  #notice{
-                                                                                                                                                                                                                                                                                                    margin:12px 20px 0}
-                                                                                                                                                                                                                                                                                                    .message-content{
-                                                                                                                                                                                                                                                                                                      font-size:11px}
-                                                                                                                                                                                                                                                                                                      .composer-note{
-                                                                                                                                                                                                                                                                                                        font-size:8px}
-                                                                                                                                                                                                                                                                                                      }
-                                                                                                                                                                                                                                                                                                      @media(prefers-color-scheme:dark){
-                                                                                                                                                                                                                                                                                                        :root{
-                                                                                                                                                                                                                                                                                                          color:#d2d8c9;
-                                                                                                                                                                                                                                                                                                          background:#1c2119;
-                                                                                                                                                                                                                                                                                                          --line:#343d2c;
-                                                                                                                                                                                                                                                                                                          --panel:#20271c}
-                                                                                                                                                                                                                                                                                                          .wordmark{
-                                                                                                                                                                                                                                                                                                            color:#ccd8b9}
-                                                                                                                                                                                                                                                                                                            .new-session,#prompt-form,dialog{
-                                                                                                                                                                                                                                                                                                              background:#242c1e;
-                                                                                                                                                                                                                                                                                                              border-color:#3a472d}
-                                                                                                                                                                                                                                                                                                              h1,.empty-state h2,.suggestions strong{
-                                                                                                                                                                                                                                                                                                                color:#c7d1bb}
-                                                                                                                                                                                                                                                                                                                .session-button.selected{
-                                                                                                                                                                                                                                                                                                                  background:#35422a;
-                                                                                                                                                                                                                                                                                                                  color:#d0debf}
-                                                                                                                                                                                                                                                                                                                  .activity-panel{
-                                                                                                                                                                                                                                                                                                                    background:#20271b}
-                                                                                                                                                                                                                                                                                                                    .composer-region{
-                                                                                                                                                                                                                                                                                                                      background:linear-gradient(transparent,#1c2119 20%)}
-                                                                                                                                                                                                                                                                                                                      .suggestions button,.tool-card,.orbit{
-                                                                                                                                                                                                                                                                                                                        background:#252f1f;
-                                                                                                                                                                                                                                                                                                                        border-color:#3a472e}
-                                                                                                                                                                                                                                                                                                                        .suggestions button:hover{
-                                                                                                                                                                                                                                                                                                                          background:#303e25}
-                                                                                                                                                                                                                                                                                                                          .tool-card pre{
-                                                                                                                                                                                                                                                                                                                            border-color:#3a472e;
-                                                                                                                                                                                                                                                                                                                            color:#adbda0}
-                                                                                                                                                                                                                                                                                                                            .context-fields input,dialog input{
-                                                                                                                                                                                                                                                                                                                              background:#20271b;
-                                                                                                                                                                                                                                                                                                                              border-color:#3d4b30;
-                                                                                                                                                                                                                                                                                                                              color:#c5d3b5}
-                                                                                                                                                                                                                                                                                                                              .task-context{
-                                                                                                                                                                                                                                                                                                                                border-color:#38462b}
-                                                                                                                                                                                                                                                                                                                                .run-status[data-active=true]{
-                                                                                                                                                                                                                                                                                                                                  background:#334625;
-                                                                                                                                                                                                                                                                                                                                  border-color:#415a2c;
-                                                                                                                                                                                                                                                                                                                                  color:#b4cd97}
-                                                                                                                                                                                                                                                                                                                                  #notice{
-                                                                                                                                                                                                                                                                                                                                    background:#39321e;
-                                                                                                                                                                                                                                                                                                                                    border-color:#51462b;
-                                                                                                                                                                                                                                                                                                                                    color:#c4b27e}
-                                                                                                                                                                                                                                                                                                                                    dialog{
-                                                                                                                                                                                                                                                                                                                                      color:#c7d7b6}
-                                                                                                                                                                                                                                                                                                                                      .cancel-button{
-                                                                                                                                                                                                                                                                                                                                        background:#3c3124;
-                                                                                                                                                                                                                                                                                                                                        border-color:#5c492e;
-                                                                                                                                                                                                                                                                                                                                        color:#c8a57d}
-                                                                                                                                                                                                                                                                                                                                        .demo-badge{
-                                                                                                                                                                                                                                                                                                                                          background:#35432b}
-                                                                                                                                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                                                                                                                                        /* Keep the composer outside the transcript scroller on short screens. */
-                                                                                                                                                                                                                                                                                                                                        .workspace{
-                                                                                                                                                                                                                                                                                                                                          height:100dvh;
-                                                                                                                                                                                                                                                                                                                                          overflow:hidden}
-                                                                                                                                                                                                                                                                                                                                          .sidebar,.activity-panel{
-                                                                                                                                                                                                                                                                                                                                            min-height:0}
-                                                                                                                                                                                                                                                                                                                                            main{
-                                                                                                                                                                                                                                                                                                                                              height:100dvh;
-                                                                                                                                                                                                                                                                                                                                              min-height:0;
-                                                                                                                                                                                                                                                                                                                                              overflow:hidden}
-                                                                                                                                                                                                                                                                                                                                              .topbar{
-                                                                                                                                                                                                                                                                                                                                                flex-shrink:0}
-                                                                                                                                                                                                                                                                                                                                                .session-toolbar{
-                                                                                                                                                                                                                                                                                                                                                  flex-shrink:0}
-                                                                                                                                                                                                                                                                                                                                                  h1{
-                                                                                                                                                                                                                                                                                                                                                    white-space:pre-line;
-                                                                                                                                                                                                                                                                                                                                                    max-width:500px}
-                                                                                                                                                                                                                                                                                                                                                    #conversation{
-                                                                                                                                                                                                                                                                                                                                                      min-height:0;
-                                                                                                                                                                                                                                                                                                                                                      overflow-y:auto;
-                                                                                                                                                                                                                                                                                                                                                      overscroll-behavior:contain}
-                                                                                                                                                                                                                                                                                                                                                      .composer-region{
-                                                                                                                                                                                                                                                                                                                                                        position:relative;
-                                                                                                                                                                                                                                                                                                                                                        flex-shrink:0}
-                                                                                                                                                                                                                                                                                                                                                        .empty-state{
-                                                                                                                                                                                                                                                                                                                                                          padding-top:26px;
-                                                                                                                                                                                                                                                                                                                                                          padding-bottom:24px}
-                                                                                                                                                                                                                                                                                                                                                          .activity-intro p,.empty-state p{
-                                                                                                                                                                                                                                                                                                                                                            color:#7e8e6e}
-                                                                                                                                                                                                                                                                                                                                                            .suggestions small{
-                                                                                                                                                                                                                                                                                                                                                              color:#8b9b7b}
-                                                                                                                                                                                                                                                                                                                                                              .composer-note{
-                                                                                                                                                                                                                                                                                                                                                                color:#8d9d7c}
-                                                                                                                                                                                                                                                                                                                                                                @media(max-width:700px){
-                                                                                                                                                                                                                                                                                                                                                                  .workspace{
-                                                                                                                                                                                                                                                                                                                                                                    grid-template-rows:auto minmax(0,1fr)}
-                                                                                                                                                                                                                                                                                                                                                                    main{
-                                                                                                                                                                                                                                                                                                                                                                      height:100%;
-                                                                                                                                                                                                                                                                                                                                                                      min-height:0}
-                                                                                                                                                                                                                                                                                                                                                                      .empty-state{
-                                                                                                                                                                                                                                                                                                                                                                        padding-top:22px}
-                                                                                                                                                                                                                                                                                                                                                                        .session-toolbar{
-                                                                                                                                                                                                                                                                                                                                                                          padding-top:22px}
-                                                                                                                                                                                                                                                                                                                                                                          h1{
-                                                                                                                                                                                                                                                                                                                                                                            font-size:23px}
-                                                                                                                                                                                                                                                                                                                                                                          }
-
-.mobile-session{display:none}
-@media(max-width:700px){
-  .mobile-session{display:block;max-width:115px}
-  .mobile-session select{width:100%;padding:7px 6px;border:1px solid var(--line);border-radius:6px;background:transparent;font-size:10px}
+/* Neutral palette and control sizing adapted from OpenCode UI v2.6.7.
+   See /opencode-LICENSE.txt. Use native light-dark() for the system setting. */
+:root {
+  color-scheme: light dark;
+  --canvas: light-dark(#fafafa,#161616);
+  --paper: light-dark(#fff,#1d1d1e);
+  --wash: light-dark(#f5f5f5,#242424);
+  --hover: light-dark(#0000000a,#ffffff0e);
+  --selected: light-dark(#00000012,#ffffff17);
+  --line: light-dark(#0000001a,#ffffff1f);
+  --edge: light-dark(#0000002a,#ffffff33);
+  --ink: light-dark(#161616,#f2f2f2);
+  --sub: light-dark(#5c5c5c,#c1c1c1);
+  --muted: light-dark(#717174,#a6a6a9);
+  --accent: light-dark(#5950bb,#b8b3ff);
+  --error: light-dark(#bd263d,#ff8294);
+  --green: light-dark(#13783f,#76dba0);
+  --shadow: 0 1px 2px -1px #0001, 0 2px 4px #00000008;
+  --float: 0 4px 8px -4px #0002, 0 12px 32px #0001;
+  font: 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  color: var(--ink);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
 }
-
-.message-state { margin-left: auto; font-size: 0.75rem; opacity: 0.7; }
-
-.composer-bottom, .model-label { flex-wrap: wrap; }
-.composer-actions { margin-left: auto; }
-#workspace-policy { font-size: 9px; }
-.file-receipt { padding: 0 14px; font-size: 11px; overflow-wrap: anywhere; }
-
-.session-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 10px;
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+body, h1, h2, p { margin: 0; }
+h1 { font-size: 23px; font-weight: 560; line-height: 1.25; letter-spacing: -.7px; }
+h2 { font-size: 17px; font-weight: 600; }
+strong { font-weight: 560; }
+button, input, textarea { font: inherit; color: inherit; background: transparent; border: 0; min-width: 0; }
+button, .options summary {
+  display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 6px;
+  border-radius: 6px; min-height: 29px; padding: 4px 8px; font-size: 13px; font-weight: 500;
+  color: var(--sub); letter-spacing: -.04px; cursor: pointer; transition: background .12s;
 }
-.delete-session {
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  padding: 7px 10px;
-  font-size: 11px;
-  white-space: nowrap;
+button:has(> svg:only-child) { padding: 6px; }
+button:hover:enabled, .options summary:hover { background: var(--hover); color: var(--ink); }
+button:disabled { cursor: default; opacity: .45; }
+button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+button.chosen, .chosen { background: var(--selected); color: var(--ink); }
+button.primary, button.danger { background: var(--ink); color: var(--paper); box-shadow: var(--shadow); padding-inline: 13px; }
+button.danger { background: #be2a41; color: white; }
+button.primary:enabled:hover, button.danger:enabled:hover { background: var(--ink); color: var(--paper); opacity: .84; }
+button.danger:enabled:hover { background: #ac1930; color: #fff; }
+button.outlined, .new { color: var(--ink); background: var(--paper); border: 1px solid var(--line); box-shadow: var(--shadow); }
+svg.lucide { flex-shrink: 0; width: 16px; height: 16px; stroke-width: 1.65; }
+small, .muted, kbd { color: var(--muted); font-size: 12px; }
+kbd { font-family: inherit; }
+.error, button.error:enabled:hover { color: var(--error); }
+.clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.grow { flex: 1; }
+.row, .actions, .toolbar, .brand, .connection, .folder, .field, .footnote, .footnote span { display: flex; align-items: center; gap: 8px; }
+.actions { justify-content: flex-end; }
+.wrap { flex-wrap: wrap; }
+.brand { font-size: 16px; font-weight: 620; letter-spacing: -.55px; }
+.brand img { width: 24px; }
+.field { padding: 0 10px; border-radius: 8px; color: var(--muted); border: 1px solid var(--line); }
+input, textarea { outline: 0; }
+input { flex: 1; padding: 8px 0; color: var(--ink); font-size: 13px; }
+.field:focus-within, .context input:focus { border-color: var(--accent); }
+.gate { min-height: 100dvh; display: grid; place-items: center; padding: 16px;
+  background: radial-gradient(ellipse at 50% 39%,color-mix(in srgb,var(--accent) 6%,transparent),transparent 60%); }
+.login, dialog, .menu {
+  background: var(--paper); border: 1px solid var(--line); box-shadow: var(--float); border-radius: 16px;
+  padding: 28px; width: min(100%, 408px); color: var(--ink); overflow-wrap: anywhere;
 }
-#delete-dialog p { overflow-wrap: anywhere; color: inherit; }
-#delete-target { font-weight: 600; }
-.dialog-actions { display: flex; gap: 10px; margin-top: 24px; }
-.dialog-actions button { justify-content: center; }
-#history-dialog { width: min(720px, calc(100vw - 24px)); }
-#history-messages { max-height: 55vh; overflow: auto; }
-#history-dialog button:disabled { opacity: 0.5; }
-.inspect-request { margin-left: auto; color: inherit; border: 0; background: transparent; text-decoration: underline; }
-#request-dialog { width: min(760px, calc(100vw - 24px)); }
-#request-body { max-height: 57vh; overflow: auto; }
-#request-body details { margin: 8px 0; padding-left: 8px; border-left: 1px solid var(--line); }
-#request-body summary { cursor: pointer; }
-#request-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-#request-dialog button:disabled { opacity: 0.5; }
-#request-dialog .dialog-actions { flex-wrap: wrap; }
-#session-search {
-  width: 100%;
-  margin: 0 0 8px;
-  padding: 6px 8px;
-  border: 1px solid var(--line, #dcd3c4);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
+.login .brand { margin-bottom: 30px; font-size: 18px; }
+.login .brand img { width: 30px; }
+.login p, dialog p { margin: 10px 0 22px; color: var(--sub); }
+.login p.error { color: var(--error); margin-bottom: 0; }
+.login label { font-size: 13px; font-weight: 550; }
+.login .field { margin-top: 6px; }
+.login input { padding: 10px 0; }
+.login .primary { width: 100%; margin-top: 14px; min-height: 40px; }
+.login small { margin-top: 24px; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.login small svg { width: 13px; }
+dialog { max-width: calc(100% - 24px); padding: 20px; }
+dialog::backdrop { background: #0004; }
+dialog:has(.choices) { width: 490px; margin: 15vh auto; padding: 6px; }
+dialog .field { border: none; border-bottom: 1px solid var(--line); padding: 4px 8px; margin-bottom: 6px; }
+.choices { max-height: 50dvh; overflow-y: auto; }
+.choices button, .sessions button, .files button, .menu button { width: 100%; justify-content: flex-start; min-height: 33px; gap: 9px; }
+.shell { height: 100dvh; display: flex; flex-direction: column; padding: 0 8px 8px; }
+.top, .tabs, .tab, .layout { display: flex; align-items: center; min-width: 0; }
+.top { gap: 4px; padding: 6px 4px; min-height: 45px; }
+.tabs { gap: 4px; overflow-x: auto; scrollbar-width: none; margin-left: 6px; }
+.tab { border-radius: 7px; flex: none; max-width: min(200px,50vw); gap: 2px; }
+.tab:hover { background: var(--hover); }
+.tab > button:first-child { flex-shrink: 1; padding-right: 2px; }
+.tab > button:first-child:hover { background: none; }
+.tab button:nth-child(2) { margin-right: 4px; min-height: 20px; padding: 3px; }
+.tab button:nth-child(2) svg { width: 13px; height: 13px; }
+.initial { display: grid; place-items: center; flex: none; background: #646466; color: white; width: 16px; height: 16px; font-size: 11px; border-radius: 4px; }
+.layout { flex: 1; min-height: 0; align-items: stretch; gap: 8px; }
+.sidebar, .surface { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.surface { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+.sidebar { width: clamp(204px,18vw,264px); flex: none; padding: 10px 6px 2px; gap: 6px; font-size: 13px; }
+.sidebar .brand { padding: 2px 8px 14px; }
+.new { justify-content: flex-start; gap: 9px; padding: 7px 10px; border-radius: 8px; }
+.sidebar .field { border-color: transparent; }
+.sidebar .field:focus-within { border-color: var(--edge); background: var(--paper); }
+.sidebar input { padding: 5px 0; }
+.folder { border-top: 1px solid var(--line); padding: 18px 10px 4px; margin-top: 2px; }
+.sessions { flex: 1; overflow-y: auto; }
+.sessions button { font-weight: 440; margin: 1px 0; padding-inline: 11px; }
+.sessions button svg { width: 14px; color: var(--muted); }
+.sessions small { display: block; padding: 6px 10px; }
+.connection { padding: 8px 2px 4px 12px; border-top: 1px solid var(--line); color: var(--sub); font-size: 12px; }
+.commands { gap: 9px; font-weight: 450; }
+.dot { display: inline-block; flex: none; height: 7px; width: 7px; border-radius: 50%; background: #da8c23; }
+.online { background: #37a564; }
+.working { background: #6473ed; }
+.chat { flex: 1; position: relative; container-type: inline-size; }
+.toolbar { padding: 9px 14px; gap: 5px; min-height: 48px; font-size: 13px; }
+.toolbar > svg, .crumb { color: var(--muted); }
+.crumb { max-width: 30%; }
+.toolbar strong { flex-shrink: 2; }
+.options { position: relative; }
+.options summary { font-size: 10px; letter-spacing: 2px; }
+.menu { position: absolute; left: 50%; transform: translateX(-50%); z-index: 4; width: 176px; padding: 6px; border-radius: 10px; }
+.menu small { display: block; padding: 6px; }
+.notice { display: flex; align-items: center; justify-content: space-between; margin: 0 14px; padding: 4px 8px; background: var(--wash); border-radius: 6px; font-size: 13px; }
+.empty { margin: auto 0; padding: 24px 0 max(24px,7vh); overflow-y: auto; display: flex; flex-direction: column; align-items: center; gap: 15px; }
+.empty > .muted { max-width: 90%; overflow-wrap: anywhere; }
+.empty h1 { text-align: center; }
+.column { width: min(100%, 820px); margin-inline: auto; padding: 0 26px; }
+.empty .column { max-width: 740px; padding-top: 8px; }
+.conversation { min-height: 0; overflow-y: auto; flex: 1; scrollbar-gutter: stable both-edges; }
+.older { display: flex; margin: auto; }
+.composer { padding-block: 10px 12px; max-height: 60dvh; overflow-y: auto; flex: none; }
+.empty .composer { max-height: none; overflow: visible; }
+.input-card { border: 1px solid var(--edge); padding: 12px 9px 9px; border-radius: 14px; background: var(--paper); box-shadow: 0 2px 6px #00000008, var(--shadow); }
+.input-card:focus-within { border-color: color-mix(in srgb, var(--ink) 32%, transparent); }
+.input-card > strong { padding: 0 6px; display: block; margin-bottom: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+textarea { display: block; resize: none; line-height: 1.55; font-size: 15px; width: 100%; min-height: 56px; max-height: 27dvh; padding: 3px 6px; field-sizing: content; }
+.input-actions { gap: 2px; margin-top: 4px; }
+.input-actions button { padding: 6px 7px; }
+.input-actions button[aria-pressed] svg:last-child { width: 12px; }
+.input-actions .plan { color: var(--accent); }
+.input-actions .model { color: var(--muted); padding: 0 6px; font-size: 13px; }
+button.send { min-width: 31px; height: 31px; border-radius: 8px; }
+button.send:disabled { opacity: .3; }
+.stop svg { width: 11px; }
+.context { padding: 4px 7px 10px; display: grid; gap: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+.context label { display: flex; align-items: center; gap: 12px; color: var(--sub); font-size: 13px; }
+.context input { border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.queue, .checklist { padding: 10px 14px; background: var(--wash); margin: 0 4px 6px; border-radius: 10px; font-size: 13px; }
+.queue .row { justify-content: space-between; }
+.suggestions { justify-content: center; margin-top: 12px; gap: 4px; }
+.suggestions button { font-size: 12px; font-weight: 430; }
+.footnote { margin: 9px 6px 0; gap: 4px 12px; flex-wrap: wrap; font-size: 11.5px; justify-content: space-between; color: var(--muted); }
+.footnote span { gap: 4px; display: inline; overflow-wrap: anywhere; }
+.footnote svg { vertical-align: middle; width: 13px; margin-right: 4px; }
+.turn { padding: 20px 0; overflow-wrap: anywhere; }
+.turn + .turn { border-top: 1px solid var(--line); }
+.message { margin-bottom: 14px; line-height: 1.65; font-size: 15px; }
+.plain { white-space: pre-wrap; }
+.message.user { background: var(--wash); padding: 10px 15px; border-radius: 12px; width: fit-content; margin: 0 0 24px auto; max-width: 90%; }
+.message > button { color: var(--muted); margin: 5px 0 0 -5px; }
+.run-actions { gap: 2px; }
+.run-actions small { margin-right: auto; text-transform: capitalize; }
+.run-actions .working { margin-right: 6px; }
+.run-actions button, .run-actions small { color: var(--muted); font-size: 12px; font-weight: 440; }
+.run-actions svg.lucide, .message > button svg.lucide { width: 14px; }
+.checklist { padding: 14px; margin: 8px 0 16px; }
+.checklist .row { padding: 5px 0; }
+.checklist svg { width: 13px; color: var(--accent); }
+.checklist button { margin-top: 8px; }
+code, pre { font: 12.5px/1.6 "SFMono-Regular",Consolas,"Liberation Mono",monospace; tab-size: 2; }
+pre { background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; white-space: pre; }
+:not(pre) > code { padding: 2px 5px; background: var(--wash); border-radius: 4px; }
+.prose { overflow-x: auto; }
+.prose > :first-child { margin-top: 0; }
+.prose > :last-child { margin-bottom: 0; }
+.prose p, .prose ul, .prose ol, .prose blockquote { margin: 10px 0; }
+.prose ul, .prose ol { padding-left: 22px; }
+.prose h1, .prose h2, .prose h3 { font-size: 1.1em; margin: 20px 0 6px; letter-spacing: -.02em; }
+.prose blockquote { color: var(--sub); padding-left: 12px; border-left: 2px solid var(--edge); }
+.prose table { border-collapse: collapse; font-size: 13px; }
+.prose th, .prose td { border: 1px solid var(--line); padding: 5px 10px; }
+.prose a, .hljs-title, .hljs-attr { color: var(--accent); }
+.hljs-keyword, .hljs-selector-tag, .hljs-tag { color: light-dark(#ab2472,#f091c7); }
+.hljs-string, .hljs-addition { color: var(--green); }
+.hljs-comment { color: var(--muted); }
+.hljs-number, .hljs-literal { color: light-dark(#177689,#7bd5e5); }
+summary { cursor: pointer; }
+.tool { margin: 10px 0; font-size: 13px; color: var(--sub); }
+.tool summary { display: flex; align-items: center; gap: 7px; padding: 7px 6px; border-radius: 6px; }
+.tool summary:hover, .tool[open] { background: var(--wash); }
+.tool summary::-webkit-details-marker, .options summary::-webkit-details-marker { display: none; }
+.tool summary svg:first-child { width: 13px; }
+.tool[open] summary svg:first-child { transform: rotate(90deg); }
+.tool[open] { border-radius: 8px; padding: 6px; }
+.tool .clip { font: 12px monospace; color: var(--muted); }
+.tool small { margin-left: auto; }
+.panel { width: 42%; }
+.layout:has(.diff.split) .panel { width: 56%; }
+.panel .toolbar { border-bottom: 1px solid var(--line); }
+.panel-body { min-height: 0; overflow: auto; padding: 16px; overflow-wrap: anywhere; font-size: 13px; }
+.panel-body p { margin: 10px 0; }
+.panel-body > details { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.panel-body details details { margin: 8px 0 8px 10px; }
+.panel-body pre { white-space: pre-wrap; }
+.activity { border-bottom: 1px solid var(--line); padding: 14px 0; }
+.activity p { color: var(--sub); margin: 6px 0; }
+.files { max-height: 25vh; overflow: auto; }
+.file-heading { margin: 14px 0 6px; }
+.diff { border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.diff-line { display: flex; }
+.diff-line code { flex: 1 1 0; min-width: 0; padding: 0 6px; white-space: pre-wrap; background: transparent; border-radius: 0; }
+.diff-line code + code { border-left: 1px solid var(--line); }
+code.add { background: #22b85414; color: var(--green); }
+code.remove { background: #ef485614; color: var(--error); }
+@container (max-width: 540px) {
+  .column { padding-inline: 12px; }
+  .toolbar { padding-inline: 9px; }
+  .crumb, .crumb + svg, .input-actions button span, .input-actions button[aria-pressed] svg { display: none; }
+  .run-actions { gap: 0; }
+  .run-actions button { padding: 4px; }
+  .run-actions svg { display: none; }
+  .input-actions button { padding: 5px; }
+  .input-actions .model { font-size: 12px; }
+  .input-actions:has(.stop) .model { display: none; }
+  .footnote { margin: 6px 0 0; }
+  .empty h1 { font-size: 20px; }
 }
-@media (max-width: 700px) {
-  #session-search { display: none; }
+@media (max-width: 1050px) {
+  .layout .panel, .layout:has(.diff.split) .panel { position: absolute; z-index: 5; inset: 45px 8px 8px auto; width: min(570px,calc(100vw - 16px)); box-shadow: var(--float); }
 }
-#keep-session { background: var(--panel); color: inherit; border: 1px solid var(--line); }
-#confirm-delete { background: #a43d35; color: #fff; }
-
-#question-form {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  max-height: 45vh;
-  margin-bottom: 8px;
-  padding: 12px;
-  overflow: auto;
+@media (max-width: 779px) {
+  .shell { padding: 0; }
+  .top { padding-inline: 8px; }
+  .chat { border-radius: 0; border-width: 1px 0 0; }
+  .sidebar { position: fixed; z-index: 8; background: var(--canvas); inset: 0 auto 0 0; width: min(300px,82vw); padding: 18px 12px; }
+  .scrim { position: fixed; inset: 0; z-index: 7; background: #0004; border-radius: 0; }
+  .scrim:hover:enabled { background: #0004; }
+  .layout .panel, .layout:has(.diff.split) .panel { inset: 45px 0 0; width: 100%; border-radius: 0; }
+  .menu { position: fixed; left: auto; right: 10px; transform: none; }
+  .composer { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  input, textarea { font-size: 16px; }
+  .login { padding: 22px; }
 }
-#question-text {
-  margin: 0 0 8px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-weight: 600;
-}
-#question-options, .question-reply {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-#question-options:not(:empty) { margin-bottom: 8px; }
-#question-form button {
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 5px 10px;
-  background: transparent;
-  color: inherit;
-  overflow-wrap: anywhere;
-}
-#question-form button[type="submit"] { font-weight: 600; }
-#question-answer {
-  flex: 1 1 180px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 6px;
-  color: inherit;
-  background: transparent;
-  resize: vertical;
-}
-
-#follow-ups {
-  max-height: 12rem;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 12px;
-  margin-bottom: 8px;
-}
-.follow-up-header, #follow-up-list li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-#follow-up-list { margin: 4px 0 0; padding: 0; }
-#follow-up-list li { min-width: 0; margin: 4px 0; }
-#follow-up-list li span { overflow-wrap: anywhere; }
-#follow-ups button {
-  flex-shrink: 0;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: inherit;
-  border-radius: 4px;
-  padding: 3px 6px;
-}
-.run-actions { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
-.run-actions .inspect-request { margin-left: 0; }
-
-#plan-option { font-size: 12px; cursor: pointer; }
-#plan-only { width: auto; vertical-align: middle; margin-right: 4px; }
-.checklist { border-left: 2px solid currentColor; padding-inline-start: 1rem; }
-.checklist .message-content { margin: .35rem 0; overflow-wrap: anywhere; }
-#changes-dialog { width: min(760px, calc(100vw - 24px)); }
-#changes-dialog button:disabled { opacity: 0.5; }
-#changes-body { max-height: 55vh; overflow: auto; }
-.change-row { border-top: 1px solid var(--line); padding: 12px 0; overflow-wrap: anywhere; }
-.change-row .inspect-request { width: auto; display: inline-block; margin-left: 12px; }
-.change-row pre { white-space: pre-wrap; font-size: 13px; }
+.files { margin-top: 8px; }
+.files details { padding-left: 12px; }
+.files summary { margin-left: -10px; padding: 4px; font-size: 13px; }
+.files summary svg { vertical-align: middle; margin-inline: 3px; }
+.files summary:hover { background: var(--wash); }

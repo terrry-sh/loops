@@ -11,7 +11,7 @@ export interface FollowUp { follow_up_id: string; text: string }
 export interface Transcript { messages: Message[]; tools: Tool[]; steering: SteeringInput[] }
 export interface Snapshot extends Transcript { session_id: string; seq: number; title: string; active_run_id: string | null; runs: Run[]; archived_runs: number; question: PendingQuestion | null; follow_ups: FollowUp[]; follow_ups_paused: boolean }
 export interface ArchivedRun extends Transcript { ordinal: number; run: Run }
-export interface Summary { session_id: string; title: string }
+export interface Summary { session_id: string; title: string; active: boolean }
 
 export function record(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected object");

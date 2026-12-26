@@ -1,9 +1,10 @@
-# Local Astro controller
+# Local web controller
 
-The first controller is an Astro web app hosted by Vega-punk on numeric loopback.
-Astro builds static HTML/CSS/TypeScript; Python serves those assets, JSON-RPC, and
-SSE from the same origin. Node builds the web app. The Python backend serves
-the result and owns the SQLite session database.
+Vega-punk serves a static Svelte 5 and TypeScript frontend on numeric loopback.
+Vite builds HTML, CSS and JavaScript into `web/dist`. The Python process serves
+the files, JSON-RPC and SSE on one origin. It owns session storage, run ordering,
+queued work, conflict detection and recovery. Node is needed only for development
+and building the frontend.
 
 ## Run
 
@@ -36,14 +37,30 @@ host command access in the app. Select other tools in
 Use `--no-commands` or `--no-edits` to disable
 the corresponding tools. [Workspace edit semantics](workspace-edits.md)
 
-The UI accepts a prompt and optional instructions, shows messages and expandable
-tool results, searches session titles, and cancels an active run. When the
+## Using the workspace
+
+Use the sidebar to search sessions by title. Each session opens in a tab.
+Closing a tab leaves the session and any running task on the server. Refreshing
+restores open tabs and the selection. Unsent drafts stay in memory per session
+until you reload. Press **Ctrl+K** or **Cmd+K** to find a command or session.
+
+Press **Enter**, **Ctrl+Enter** or **Cmd+Enter** to send and **Shift+Enter** for a
+newline. Use **+** for instructions and demo file selection. Select **Build** to
+switch to **Plan** for a read-only task. While a task runs, sending steers that
+run. Use **Alt+Enter** to queue a separate task with the selected mode.
+
+Open **Run activity** for tool status and token counts. **Inspect request**
+shows the inputs to each model request. **Changes** lists checkpointed edits
+and shows unified or split previews. Undo requires confirmation. The Python
+backend checks the session sequence and file contents before restoring files.
+
+Expand a tool call to see its arguments and output. **Stop** cancels an active run. When the
 agent asks a question, choose a suggested answer or enter your own. Use **History**
 to browse runs that have been archived from the live view. Refresh reattaches to an
 authoritative snapshot and then observes updates. Disconnecting an observer does
 not cancel the backend-owned run.
 
-The selected session has a **Delete session** toolbar action when the backend
+The session menu beside the title includes **Delete session** when the backend
 advertises deletion support. It stays disabled while running/cancelling. The
 confirmation names the session and focuses **Keep session** first. Confirming
 removes its conversation/history and run/tool records; workspace files stay unchanged.
@@ -67,9 +84,9 @@ Live tasks send prompts, history, and tool results to the selected provider.
 The adapter exposes these text-only protocol endpoints:
 
 - POST `/v1/rpc`: initialize, session/create, session/list, session/attach,
-  session/delete, session/history, session/follow_ups, session/fork,
+  session/delete, session/status, session/history, session/follow_ups, session/fork,
   subscription/close, run/start, run/steer, run/answer_question, run/inspect,
-  and run/cancel.
+  run/changes, run/undo and run/cancel.
 - POST `/v1/session/export` streams a JSONL download for a `session_id`. An
   optional `through` selects the last included finished run by one-based ordinal.
 - GET `/v1/subscriptions/{id}/events`: authenticated fetch/SSE with bounded queues.
@@ -166,6 +183,21 @@ Restarting resets the process mutation budget. Deleting an idle session removes
 both its live transcript and its archived runs.
 
 The listener binds 127.0.0.1, rejects other Host names and cross-origin requests,
-and requires a bearer token for RPC, schema, and event streams. Text renders
-through textContent, not HTML. Static assets have a restrictive CSP. The workspace
+and requires a bearer token for RPC, schema, and event streams. Assistant
+messages use Markdown with raw HTML and images disabled. Only HTTP(S) links are clickable. Tool results, user input
+and diffs render as text. Static assets have a restrictive CSP. The workspace
 file tool still assumes trusted local files; root resolution is not an OS sandbox.
+
+## Developing the frontend
+
+After setup, run `pnpm --dir vega-punk/web dev` alongside `just serve`. Vite
+rebuilds the static files on edits. Refresh the browser to pick up changes.
+
+From `vega-punk/web`, run `pnpm check`, `pnpm build`, then `pnpm test`.
+Install the test browser once with `pnpm exec playwright install chromium --only-shell`.
+The tests launch the workspace's Python CLI with an isolated temporary
+configuration, offline demo model and ephemeral sessions.
+
+The theme adapts neutral colours and button sizing from
+[OpenCode UI v2.6.7](https://github.com/anomalyco/opencode/tree/v2.6.7/packages/ui).
+The build includes the [MIT notice](../web/public/opencode-LICENSE.txt).

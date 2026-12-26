@@ -23,7 +23,7 @@ the ones you need, then select **Save changes**. **Bash only** restores
 the default selection. **Done** stops the editor. You can also stop it
 with Ctrl+C. Use `config --no-open` to print the private link without
 opening a browser. The editor ships with the Python package and runs
-independently of the Astro frontend.
+independently of the Svelte frontend.
 
 Restart `tui` or `serve` to pick up changes. Both commands read
 `$XDG_CONFIG_HOME/vega-punk/tools.json` or `~/.config/vega-punk/tools.json`
@@ -148,7 +148,8 @@ Exploration agents remain read-only in their parent's checkout.
 
 ## Plans and checklists
 
-Select **Plan only** for a new task or queued follow-up. The backend offers only
+In the browser, toggle **Build** to **Plan** for a new task or queued follow-up.
+In the terminal, select **Plan only**. The backend offers only
 enabled discovery, file reading, question, checklist and exploration tools.
 With the Bash-only default, plan mode has no tools. It withholds commands,
 file changes and network tools even if the model requests them directly.
