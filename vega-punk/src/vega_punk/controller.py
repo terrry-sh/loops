@@ -170,6 +170,7 @@ class Controller:
         self.execution_policy = policy.label
         self.file_edits = policy.allow_edits
         self.allow_explore = "explore" in policy.extra_tools
+        self.allow_question = "question" in policy.core_tools
         self.command_timeout_seconds = policy.command_timeout_seconds
         self.context_window_tokens = policy.context_window_tokens
         self.output_reserve_tokens = 1024
@@ -216,12 +217,17 @@ class Controller:
                 "vega.follow_ups",
                 "vega.session_fork",
                 "vega.session_export",
-                "vega.question",
                 "vega.session_history",
                 "vega.run_inspection",
             )
             + (("vega.changes",) if self.checkpoints else ())
-            + (("vega.demo", "vega.demo_question") if self.provider == "demo" else ()),
+            + (("vega.question",) if self.allow_question else ())
+            + (("vega.demo",) if self.provider == "demo" else ())
+            + (
+                ("vega.demo_question",)
+                if self.provider == "demo" and self.allow_question
+                else ()
+            ),
             storage_status=self.storage_status,
             capabilities=w.Capabilities(
                 text_deltas=self.provider != "demo",
@@ -609,6 +615,14 @@ class Controller:
         )
 
     def _check_extensions(self, extensions: w.Extensions) -> None:
+        if (
+            extensions.demo is not None
+            and extensions.demo.ask_question
+            and not self.allow_question
+        ):
+            raise w.ProtocolError(
+                "invalid_params", "Interactive prompts are disabled", -32602
+            )
         if self.provider != "demo" and extensions.demo is not None:
             raise w.ProtocolError(
                 "invalid_params",
@@ -639,8 +653,8 @@ class Controller:
             )
         if extensions.run.plan:
             instructions += (
-                "\nRead-only plan mode. Investigate the request and use update_plan "
-                "to propose actionable steps. Explain the plan and wait for a new "
+                "\nPlan mode. Investigate without making changes. Propose a checklist "
+                "of actionable steps. Explain the plan and wait for a new "
                 "task before implementing it."
             )
         sections = instruction_sections(

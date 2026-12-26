@@ -47,7 +47,7 @@ def main() -> None:
     edit_tools.add_argument(
         "--allow-edits",
         action="store_true",
-        help="Enable dedicated file edit tools (default on POSIX)",
+        help="Permit file edit tools selected in config (permitted on POSIX by default)",
     )
     edit_tools.add_argument(
         "--no-edits",
@@ -59,7 +59,7 @@ def main() -> None:
     command_tools.add_argument(
         "--allow-commands",
         action="store_true",
-        help="Enable Bash and argv command tools (default on POSIX)",
+        help="Permit Bash and other selected command tools (permitted on POSIX by default)",
     )
     command_tools.add_argument(
         "--no-commands",
@@ -108,6 +108,14 @@ def main() -> None:
         help="Keep sessions only for this process",
     )
     commands = parser.add_subparsers(dest="command")
+    settings = commands.add_parser(
+        "config", help="Configure agent tools in your browser"
+    )
+    settings.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Print the local link without opening a browser",
+    )
     serve_command = commands.add_parser(
         "serve", parents=[shared], help="Host the local Astro controller"
     )
@@ -147,6 +155,18 @@ def main() -> None:
         parser.print_help()
         return
 
+    if command == "config":
+        from vega_punk.config_server import configure
+
+        no_open: bool = arguments.no_open
+        try:
+            asyncio.run(configure(open_browser=not no_open))
+        except (ValueError, OSError) as error:
+            settings.error(str(error))
+        except KeyboardInterrupt:
+            pass
+        return
+
     if command == "rex-config":
         from vega_punk.rex import trust_rule
 
@@ -160,6 +180,7 @@ def main() -> None:
     from vega_punk.copilot import CopilotConfig
     from vega_punk.runtime import ModelConfig, workspace_state_file
     from vega_punk.session_store import StoreError
+    from vega_punk.tool_config import CORE_TOOLS, EDIT_TOOLS, config_path, load_config
     from vega_punk.workspace import WorkspacePolicy
 
     root: Path = arguments.root
@@ -199,17 +220,21 @@ def main() -> None:
     context_window: int = arguments.context_window
     requests_per_minute: int | None = arguments.requests_per_minute
     try:
+        enabled = frozenset(load_config(config_path()).enabled)
         policy = WorkspacePolicy(
-            allow_edits=allow_edits,
+            core_tools=enabled & CORE_TOOLS,
+            allow_edits=allow_edits and bool(enabled & EDIT_TOOLS),
             allow_commands=allow_commands,
             command_timeout_seconds=command_timeout,
             background_timeout_seconds=background_timeout,
-            allow_webfetch=allow_webfetch,
-            extra_tools=frozenset(extra_tools),
+            allow_webfetch=allow_webfetch and "webfetch" in enabled,
+            extra_tools=frozenset(extra_tools).union(
+                name for name in EXTRA_TOOL_NAMES if name in enabled
+            ),
             context_window_tokens=context_window,
             requests_per_minute=requests_per_minute,
         )
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         parser.error(str(error))
 
     config: ModelConfig | None = None

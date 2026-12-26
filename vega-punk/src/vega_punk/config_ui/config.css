@@ -1,0 +1,108 @@
+:root {
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color-scheme: light dark;
+  --bg: #f8f9f5;
+  --surface: #fff;
+  --ink: #243021;
+  --muted: #606c5b;
+  --line: #dfe4d9;
+  --tint: #e7efdf;
+  --accent: #355e33;
+  --switch: #528448;
+  --track: #c1c8bd;
+  --danger: #a43625;
+  background: var(--bg);
+  color: var(--ink);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151913; --surface: #1e251d; --ink: #eef3e8; --muted: #a9b7a5;
+    --line: #394335; --tint: #2c4028; --accent: #b6dba2;
+    --switch: #629951; --track: #586054; --danger: #ffa99b;
+  }
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, p, h1, h2 { margin: 0 }
+p { color: var(--muted) }
+button, input { color: inherit; font: inherit }
+button {
+  padding: 8px 14px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--surface); cursor: pointer; font-size: 14px; font-weight: 550;
+}
+button:enabled:hover, .row:has(input:enabled):hover { background: var(--bg) }
+button:disabled { opacity: .52; cursor: default }
+:focus-visible, .search:focus-within { outline: 2px solid var(--switch); outline-offset: 3px }
+svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; flex-shrink: 0 }
+.wrap { width: min(100% - 64px, 1040px); margin-inline: auto }
+header, footer { background: var(--surface) }
+header { border-bottom: 1px solid var(--line) }
+.bar, .brand, .intro, .presets, .row, .required, .search, nav button { display: flex; align-items: center; gap: 10px }
+header .bar { min-height: 70px }
+.brand { color: var(--accent); font-size: 24px; font-weight: 700; letter-spacing: -1.2px; gap: 6px }
+.brand svg { width: 24px; height: 24px; stroke: none }
+.local { padding-left: 16px; margin-left: 8px; font-size: 14px; color: var(--muted); border-left: 1px solid var(--line) }
+#done, .presets { margin-left: auto }
+.intro { margin: 42px 0 32px; align-items: flex-end; flex-wrap: wrap; gap: 18px }
+h1 { font-size: clamp(32px, 4vw, 42px); letter-spacing: -.035em; line-height: 1.2; margin-bottom: 8px; font-weight: 650 }
+#editor { display: grid; grid-template-columns: 224px 1fr; align-items: start; gap: 48px; padding-bottom: 124px }
+aside { position: sticky; top: 20px }
+nav { display: grid; gap: 4px }
+nav button { background: none; border: 0; padding: 11px 14px; text-align: left; font-size: 15px; color: var(--muted) }
+nav button span { margin-left: auto; font-size: 13px; font-variant-numeric: tabular-nums }
+nav button:enabled:hover, nav button[aria-pressed=true] { color: var(--accent); background: var(--tint) }
+nav button[aria-pressed=true] { font-weight: 650 }
+.note { border-top: 1px solid var(--line); margin: 24px 8px; padding: 20px 4px 0; font-size: 13px }
+.note svg { display: inline; vertical-align: middle; margin-right: 6px }
+.note p { margin-top: 6px }
+section { min-width: 0 }
+.search { padding: 0 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; color: var(--muted) }
+.search input { width: 100%; min-width: 0; border: none; outline: none; background: none; padding: 12px 0; color: var(--ink) }
+.search input::placeholder { color: var(--muted) }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); margin: 24px 0 9px 2px }
+.group { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: hidden; box-shadow: 0 2px 4px #20302004 }
+.row { padding: 16px 20px; cursor: pointer; min-height: 80px; scroll-margin-bottom: 100px }
+.row + .row { border-top: 1px solid var(--line) }
+.detail { display: grid; gap: 3px; margin-right: auto }
+code { font: 600 15px/1.4 ui-monospace, "SFMono-Regular", Menlo, monospace; letter-spacing: -.02em }
+.detail span, .required, #feedback { font-size: 14px; color: var(--muted) }
+.required { font-size: 12px; gap: 4px; margin-right: 6px; color: var(--accent) }
+.required svg { width: 14px }
+.row:has(input:disabled) { cursor: default }
+input[role=switch] {
+  appearance: none; flex: 0 0 42px; width: 42px; height: 24px; padding: 3px; margin: 0;
+  border: 0; background: var(--track); border-radius: 20px; cursor: inherit;
+}
+input[role=switch]::before { display: block; content: ""; width: 18px; height: 18px; background: white; border-radius: 50%; box-shadow: 0 1px 3px #0002 }
+input[role=switch]:checked { background: var(--switch) }
+input[role=switch]:checked::before { transform: translateX(18px) }
+input[role=switch]:disabled { opacity: .65 }
+#empty { padding: 32px; text-align: center }
+footer { position: fixed; inset: auto 0 0; border-top: 1px solid var(--line); box-shadow: 0 -6px 18px #24302106 }
+footer .bar { min-height: 84px; padding: 12px 0 }
+.summary { margin-right: auto; display: grid; gap: 2px }
+#save { padding-inline: 21px; color: var(--surface); background: var(--accent); border-color: var(--accent) }
+#save:enabled:hover { filter: brightness(1.12) }
+#undo { border-color: transparent; background: transparent }
+#undo:enabled:hover { color: var(--accent); text-decoration: underline }
+#feedback.error { color: var(--danger) }
+@media (max-width: 800px) {
+  .wrap { width: calc(100% - 32px) }
+  .intro { margin: 26px 0 18px }
+  .presets { margin: 0 }
+  #editor { display: flex; flex-direction: column; gap: 18px; padding-bottom: 156px }
+  section, aside { width: 100% }
+  aside { position: static }
+  nav { grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 2px }
+  nav button { padding: 9px 8px; white-space: nowrap; font-size: 13px; gap: 5px }
+  .note { border: none; display: flex; gap: 6px; margin: 14px 0 0; padding: 0 }
+  .note strong { display: none }
+  .note p { margin: 0 }
+  .row { padding: 14px; gap: 5px; scroll-margin-bottom: 140px }
+  .detail span, #feedback { font-size: 13px }
+  .required { gap: 0; font-size: 0 }
+  .local { font-size: 12px; padding-left: 10px; margin-left: 0 }
+  footer .bar { min-height: 76px; flex-wrap: wrap; gap: 6px }
+  .summary { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; font-size: 14px }
+  #save { flex: 1 }
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Agent tools · Vega-punk</title>
+  <link rel="stylesheet" href="/config.css">
+  <script defer src="/config.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar">
+    <div class="brand"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M3 5h6l5 13 5-13h6L14 27z" fill="currentColor"/></svg>vega-punk</div>
+    <span class="local">Local settings</span>
+    <button id="done" disabled>Done</button>
+  </div></header>
+  <main class="wrap">
+    <div class="intro">
+      <div><h1>Agent tools</h1><p>Choose the tools available to Vega-punk across your workspaces.</p></div>
+      <div class="presets"><button id="reset" disabled>Bash only</button><button id="all" disabled>Enable all</button></div>
+    </div>
+    <p id="loading" role="status">Loading tools…</p>
+    <div id="editor" hidden>
+      <aside>
+        <nav aria-label="Filter tools"></nav>
+        <div class="note">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>
+          <strong>Shell access</strong>
+          <p>Bash can still run commands, change files and access the network when other tools are off.</p>
+        </div>
+      </aside>
+      <section aria-label="Tools">
+        <label class="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" placeholder="Search tools" aria-label="Search tools" autocomplete="off">
+        </label>
+        <div id="list"></div>
+        <p id="empty" hidden>No matching tools in this category.</p>
+      </section>
+    </div>
+  </main>
+  <footer hidden><div class="wrap bar">
+    <div class="summary"><strong id="count"></strong><span id="feedback" role="status"></span></div>
+    <button id="undo" disabled>Discard</button>
+    <button id="save" disabled>Save changes</button>
+  </div></footer>
+  <template id="row">
+    <label class="row">
+      <span class="detail"><code></code><span></span></span>
+      <span class="required" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Required</span>
+      <input type="checkbox" role="switch">
+    </label>
+  </template>
+</body>
+</html>

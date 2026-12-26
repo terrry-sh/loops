@@ -11,9 +11,11 @@ from vega_punk.discovery import Discovery
 from vega_punk.domain import EXTRA_TOOL_NAMES, ExtraToolName
 from vega_punk.edit_file import CreateFile, EditFile, WorkspaceFiles
 from vega_punk.patch import Patch
+from vega_punk.planning import UpdatePlan
 from vega_punk.question import AskQuestion, Question
 from vega_punk.read_file import ReadFile
 from vega_punk.run_command import Bash, RunCommand
+from vega_punk.tool_config import CORE_TOOLS, JOB_TOOLS
 from vega_punk.tools import Tool, ToolRegistry
 from vega_punk.webfetch import WebFetch
 
@@ -28,8 +30,11 @@ class WorkspacePolicy:
     extra_tools: frozenset[ExtraToolName] = frozenset()
     context_window_tokens: int = 32768
     requests_per_minute: int | None = None
+    core_tools: frozenset[str] = CORE_TOOLS
 
     def __post_init__(self) -> None:
+        if "bash" not in self.core_tools or not self.core_tools <= CORE_TOOLS:
+            raise ValueError("Invalid core tools selection")
         if self.requests_per_minute is not None and self.requests_per_minute < 1:
             raise ValueError("Requests per minute must be positive")
         if not self.extra_tools.issubset(EXTRA_TOOL_NAMES):
@@ -75,7 +80,9 @@ def workspace_tools(
     ]
     if os.name == "posix":
         tools.append(Discovery(root, "grep"))
-    parallel_reads = frozenset(tool.definition.name for tool in tools)
+    parallel_reads = (
+        frozenset(tool.definition.name for tool in tools) & policy.core_tools
+    )
     if policy.allow_edits:
         files = WorkspaceFiles(root, max_bytes=max_bytes)
         tools.extend(
@@ -89,14 +96,18 @@ def workspace_tools(
         )
     if policy.allow_commands:
         runner = RunCommand(root, timeout_seconds=policy.command_timeout_seconds)
-        tools.extend((Bash(runner, jobs), runner))
+        if not policy.core_tools & JOB_TOOLS:
+            jobs = None
+        tools.extend((Bash(runner, jobs, policy.core_tools & JOB_TOOLS), runner))
         if jobs is not None:
             tools.extend((BashJob(jobs), Monitor(jobs)))
     if policy.allow_webfetch:
         tools.append(WebFetch())
     if ask is not None:
         tools.append(Question(ask))
+    tools.append(UpdatePlan())
     extras = tuple(
         tool for tool in available_extras if tool.definition.name in policy.extra_tools
     )
-    return ToolRegistry(tuple(tools), extras, parallel_reads)
+    enabled = tuple(tool for tool in tools if tool.definition.name in policy.core_tools)
+    return ToolRegistry(enabled, extras, parallel_reads)

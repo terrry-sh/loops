@@ -132,24 +132,27 @@ class CommandDefaultsTest(TestCase):
         with TemporaryDirectory() as directory:
             base = ["vega-punk", "serve", "--root", directory, "--ephemeral"]
             for flags, commands, webfetch, timeout in (
-                ([], True, True, 3600),
+                ([], True, False, 3600),
                 (
                     ["--allow-commands", "--background-timeout", "7200"],
                     True,
-                    True,
+                    False,
                     7200,
                 ),
-                (["--no-commands"], False, True, 3600),
+                (["--no-commands"], False, False, 3600),
                 (["--no-webfetch"], True, False, 3600),
             ):
                 with (
                     self.subTest(flags=flags),
+                    patch.dict(os.environ, XDG_CONFIG_HOME=directory),
                     patch("sys.argv", base + flags),
                     patch("vega_punk.server.serve") as serve,
                 ):
                     main()
                     serve.assert_awaited_once()
                     policy = serve.await_args.kwargs["policy"]
+                    self.assertEqual(policy.core_tools, {"bash"})
+                    self.assertFalse(policy.allow_edits)
                     self.assertEqual(policy.allow_commands, commands)
                     self.assertEqual(policy.allow_webfetch, webfetch)
                     self.assertEqual(policy.background_timeout_seconds, timeout)

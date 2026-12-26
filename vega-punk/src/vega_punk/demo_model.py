@@ -17,7 +17,7 @@ from vega_punk.domain import (
 )
 from vega_punk.effects import Gen, fn
 
-DEMO_QUESTION = "vega-demo-question"
+DEMO_QUESTION = "vega-demo-input"
 
 
 def _question_reply(request: ModelRequest) -> ModelReply:
@@ -52,8 +52,14 @@ class DemoModel:
     def generate(self, request: ModelRequest) -> Gen[ModelReply, ModelError]:
         last = request.messages[-1]
         script = request.instructions.partition("\n")[0]
+        available = {tool.name for tool in request.tools}
+        reader = "read_file" if "read_file" in available else "read"
         if script == DEMO_QUESTION:
-            reply = _question_reply(request)
+            reply = (
+                _question_reply(request)
+                if "question" in available
+                else ModelReply("Interactive prompts are disabled.")
+            )
         elif isinstance(last, ToolResult):
             prefix = (
                 "The file could not be read."
@@ -63,6 +69,10 @@ class DemoModel:
             reply = ModelReply(
                 f"{prefix}\n\n{last.content}\n\nThis is a scripted demo result; no language model was called."
             )
+        elif reader not in available or not script.startswith("vega-demo-file:"):
+            reply = ModelReply(
+                "This offline demo needs a file reader. Enable one in vega-punk config and restart, or choose a live provider."
+            )
         else:
             assert isinstance(last, UserMessage)
             # The controller supplies this explicit demo-only instruction. A real
@@ -71,7 +81,7 @@ class DemoModel:
             arguments: dict[str, str] = {"path": path}
             reply = ModelReply(
                 content="I’ll read the selected workspace file.",
-                tool_calls=(ToolCall(uuid4().hex, "read_file", json.dumps(arguments)),),
+                tool_calls=(ToolCall(uuid4().hex, reader, json.dumps(arguments)),),
                 finish_reason="tool_calls",
             )
         yield from sleep(self.delay)

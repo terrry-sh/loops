@@ -377,6 +377,7 @@ class RunCommand:
 class Bash:
     runner: RunCommand
     jobs: BackgroundJobs | None = None
+    job_tools: frozenset[str] = frozenset({"bash_job", "monitor"})
     _shell: str | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -390,10 +391,11 @@ class Bash:
         background = ""
         property_schema = ""
         if self.jobs is not None:
-            background = (
-                f" Set background to true for a managed job lasting up to {self.jobs.timeout_seconds} seconds. "
-                "Use bash_job to inspect or stop it, and monitor to watch for output or exit."
-            )
+            background = f" Set background to true for a managed job lasting up to {self.jobs.timeout_seconds} seconds."
+            if "bash_job" in self.job_tools:
+                background += " Use bash_job to inspect or stop it."
+            if "monitor" in self.job_tools:
+                background += " Use monitor to watch for output or exit."
             property_schema = ',"background":{"type":"boolean","default":false}'
         return ToolDefinition(
             "bash",

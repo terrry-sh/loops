@@ -63,7 +63,7 @@ def workspace_agent(
     if not isinstance(registry, ToolRegistry):
         raise TypeError("Workspace runs require a tool registry")
     if plan:
-        allowed = registry.parallel_reads | {"question"}
+        allowed = registry.parallel_reads | {"question", "update_plan"}
         registry = replace(
             registry,
             tools=tuple(t for t in registry.tools if t.definition.name in allowed),
@@ -89,7 +89,6 @@ def workspace_agent(
         explorer = Explore((yield from ModelKey.read()), reads, request)
         registry = replace(registry, extra_tools=(*registry.extra_tools, explorer))
         child_usage = explorer.total_usage
-    registry = replace(registry, tools=(*registry.tools, UpdatePlan()))
     effect = run_agent(
         request,
         run_id=run_id,

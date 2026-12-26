@@ -82,6 +82,7 @@ class ExtraToolsTest(IsolatedAsyncioTestCase):
             ):
                 with (
                     self.subTest(flags=flags),
+                    patch.dict(os.environ, XDG_CONFIG_HOME=directory),
                     patch("sys.argv", argv + flags),
                     patch("vega_punk.server.serve") as serve,
                 ):

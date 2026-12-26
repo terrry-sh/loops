@@ -21,6 +21,7 @@ from vega_punk.project_context import project_instructions
 from vega_punk.services import EventsKey, ModelKey, ModelLimiter, ToolsKey
 from vega_punk.session_search import SessionSearch
 from vega_punk.session_store import SessionStore, StoreIdentity
+from vega_punk.tool_config import JOB_TOOLS
 from vega_punk.tools import Tool
 from vega_punk.workspace import WorkspacePolicy, workspace_tools
 from vega_punk.workspace_diff import WorkspaceDiff
@@ -117,7 +118,7 @@ async def open_workspace(
             model_layer = Layer.succeed(ModelKey, DemoModel())
 
         jobs = None
-        if policy.allow_commands:
+        if policy.allow_commands and policy.core_tools & JOB_TOOLS:
             jobs = BackgroundJobs(
                 controller.active_session_for_run,
                 timeout_seconds=policy.background_timeout_seconds,
