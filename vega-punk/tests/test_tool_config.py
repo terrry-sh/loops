@@ -15,6 +15,7 @@ from vega_punk import wire as w
 from vega_punk.anthropic import AnthropicConfig, encode_request
 from vega_punk.cli import main
 from vega_punk.config_server import config_app
+from vega_punk.controller import Controller
 from vega_punk.copilot import CopilotConfig
 from vega_punk.copilot_openai import _chat_payload, _responses_payload
 from vega_punk.domain import ModelReply, ToolCall
@@ -95,6 +96,24 @@ class SettingsServerTest(IsolatedAsyncioTestCase):
 
 @skipUnless(os.name == "posix", "POSIX tools")
 class ConfiguredLaunchTest(TestCase):
+    def test_demo_controls_follow_selected_tools(self):
+        for selection in ({"bash"}, {"bash", "read"}, {"bash", "question"}, CORE_TOOLS):
+            policy = WorkspacePolicy(core_tools=frozenset(selection))
+            controller = Controller("example", policy=policy)
+            info = controller.initialize(
+                w.Initialize(
+                    supported_versions=(1,),
+                    client=w.ClientInfo(name="test", version="1"),
+                )
+            )
+            self.assertEqual("vega.demo_file" in info.extensions, "read" in selection)
+            self.assertEqual(
+                "vega.demo_question" in info.extensions, "question" in selection
+            )
+            self.assertEqual(
+                "vega.question" in info.extensions, "question" in selection
+            )
+
     def test_cli_applies_same_settings_and_explicit_restrictions(self):
         root = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=root))

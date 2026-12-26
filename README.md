@@ -20,6 +20,11 @@ The terminal frontend runs the agent in the same Python process. See the
 [Vega-punk guide](vega-punk/README.md#terminal-frontend) for shortcuts and session
 persistence.
 
+On macOS and Linux, the CLI starts with Bash as its only agent tool.
+Run `uv run --locked --package vega-punk vega-punk config` to
+[choose tools in your browser](vega-punk/README.md#configure-tools).
+Enable a file reader to try the offline file demo.
+
 For the web frontend, also install `just`, Node.js 24, and pnpm 11, then run the
 following commands from the repository root.
 

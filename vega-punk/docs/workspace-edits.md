@@ -9,9 +9,9 @@ The tool captures regular files up to its snapshot limits and reports incomplete
 coverage or a truncated preview in its response. The baseline lasts for the
 current run.
 
-The CLI enables `edit`, `write`, and `patch` by default on POSIX. Pass
-`--no-edits` to disable dedicated edits or `--allow-edits` to enable them
-explicitly. Use `--no-commands` to disable shell access as well.
+Enable individual editing tools in [`vega-punk config`](../README.md#configure-tools).
+Pass `--no-edits` to disable dedicated edits or `--allow-edits` to permit
+the configured tools. Use `--no-commands` to disable shell access as well.
 [Command execution](commands.md)
 
 ```sh

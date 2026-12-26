@@ -171,6 +171,7 @@ class Controller:
         self.file_edits = policy.allow_edits
         self.allow_explore = "explore" in policy.extra_tools
         self.allow_question = "question" in policy.core_tools
+        self.allow_demo_file = bool({"read_file", "read"} & policy.core_tools)
         self.command_timeout_seconds = policy.command_timeout_seconds
         self.context_window_tokens = policy.context_window_tokens
         self.output_reserve_tokens = 1024
@@ -223,6 +224,11 @@ class Controller:
             + (("vega.changes",) if self.checkpoints else ())
             + (("vega.question",) if self.allow_question else ())
             + (("vega.demo",) if self.provider == "demo" else ())
+            + (
+                ("vega.demo_file",)
+                if self.provider == "demo" and self.allow_demo_file
+                else ()
+            )
             + (
                 ("vega.demo_question",)
                 if self.provider == "demo" and self.allow_question
@@ -609,7 +615,6 @@ class Controller:
             raise w.ProtocolError(
                 "conflict", "Session changed; refresh before submitting"
             )
-        self._check_extensions(params.extensions)
         return self._begin(
             session, _prompt_text(params.input), params.extensions, params.mutation_id
         )
@@ -642,6 +647,7 @@ class Controller:
         old = session.snapshot
         if self.launch is None:
             raise w.ProtocolError("unavailable", "Runtime is not ready")
+        self._check_extensions(extensions)
         demo = extensions.demo or w.DemoOptions()
         todos = old.runs[-1].todos if old.runs else ()
         instructions = extensions.run.instructions or demo.instructions

@@ -46,10 +46,9 @@ if provider environment variables are present. API keys are never CLI arguments.
 
 The backend remains bound to loopback. In live mode the browser shows the model
 ID, hides the demo file selector, sends prompt/instructions normally, and streams responses while showing
-successful-run token usage in Activity. The model may choose the registered
-read_file tool. Add --allow-edits to register edit_file and create_file; see
-[workspace edit semantics](workspace-edits.md). The CLI enables Bash and argv tools
-on POSIX by default. [Host command execution](commands.md)
+successful-run token usage in Activity. On POSIX the CLI starts with Bash only.
+Use [`vega-punk config`](../README.md#configure-tools) to select additional
+[workspace edits](workspace-edits.md) and [host commands](commands.md).
 
 Prompts, successful conversation history, and tool results leave the machine
 for the provider.

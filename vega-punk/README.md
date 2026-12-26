@@ -9,6 +9,40 @@ Follow the [workspace setup](../README.md#run-vega-punk) for the browser build.
 Run `uv run --locked --package vega-punk vega-punk --help` from the repository
 root to see CLI options.
 
+## Configure tools
+
+On macOS and Linux, new CLI installations start with **Bash only**.
+Run `vega-punk config` or use this command from the repository root.
+
+```sh
+uv run --locked --package vega-punk vega-punk config
+```
+
+The command opens a local browser editor. Search the 20 tools, switch on
+the ones you need, then select **Save changes**. **Bash only** restores
+the default selection. **Done** stops the editor. You can also stop it
+with Ctrl+C. Use `config --no-open` to print the private link without
+opening a browser. The editor ships with the Python package and runs
+independently of the Astro frontend.
+
+Restart `tui` or `serve` to pick up changes. Both commands read
+`$XDG_CONFIG_HOME/vega-punk/tools.json` or `~/.config/vega-punk/tools.json`
+for all workspaces. The file contains only the enabled names. Python
+embedders continue to supply their own `WorkspacePolicy`.
+
+Disabled tools are absent from model tool definitions, generated tool
+instructions and execution. Existing conversation history, task instructions
+and your own AGENTS.md text stay intact. For the offline demo, enable
+`read` or `read_file` to view a file, or `question` to test a prompt.
+The demo never runs Bash to substitute for a disabled tool.
+
+**Bash retains host permissions**, including access to files and the
+network. Disabling dedicated tools does not sandbox the shell. Bash is
+locked in the editor. For a restricted launch, `--no-commands` withholds
+all shell and command tools, including Bash. `--no-edits` and
+`--no-webfetch` further restrict the saved selection. An explicit
+`--extra-tool` adds that tool for one launch.
+
 ## Terminal frontend
 
 ```sh
@@ -114,8 +148,9 @@ Exploration agents remain read-only in their parent's checkout.
 
 ## Plans and checklists
 
-Select **Plan only** for a new task or queued follow-up. The backend gives that
-run file discovery, reads, questions, and a checklist. It withholds commands,
+Select **Plan only** for a new task or queued follow-up. The backend offers only
+enabled discovery, file reading, question, checklist and exploration tools.
+With the Bash-only default, plan mode has no tools. It withholds commands,
 file changes and network tools even if the model requests them directly.
 Steering keeps the current run's mode. Previously started jobs can still run.
 
@@ -163,17 +198,17 @@ recovery limits.
 
 ## Models and tools
 
-Use `read` with optional line ranges, `ls` to list a directory, `glob` to find
-paths by pattern, and `grep` to search file contents. On POSIX, the CLI also
-enables `edit`, `write`, `patch`, `bash`, and `run_command` by default. Bash
-can start a background job for a build, test suite, or server. Use `bash_job`
+Enable `read` for optional line ranges, `ls` to list a directory, `glob` to find
+paths by pattern, and `grep` to search file contents. With `bash_job` or
+`monitor` enabled, Bash can start a background job for a build, test suite,
+or server. Use `bash_job`
 to inspect or stop a job or request an exit notification with `notify`.
 Use `monitor` with `wait_seconds: null` to wait for output or exit without polling. Use
 `--no-commands` and `--no-edits` to control these capabilities.
 [Workspace edits](docs/workspace-edits.md) · [Command execution](docs/commands.md)
 
 `webfetch` reads a public HTTP or HTTPS URL and returns bounded text and the
-final URL. The CLI enables it independently of shell access. Use
+final URL. Select it independently of shell access. Use
 `--no-webfetch` to disable it.
 
 Core tools are available according to the workspace policy. To opt into `diff`

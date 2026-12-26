@@ -517,10 +517,17 @@ async function connect(token: string): Promise<void> {
     model = modelInfo(initialized);
     element("model-name", HTMLSpanElement).textContent = model.demo ? "Scripted model" : model.model;
     element("demo-badge", HTMLSpanElement).hidden = !model.demo;
-    element("file-context", HTMLLabelElement).hidden = !model.demo;
-    element("model-note", HTMLParagraphElement).textContent = model.demo
-      ? "Runs locally · The scripted demo reads the selected file or asks a test question."
-      : "Agent runs locally · Prompts, conversation, and tool results are sent to Anthropic.";
+    const demoFile = model.demo && extensions.includes("vega.demo_file");
+    element("file-context", HTMLLabelElement).hidden = !demoFile;
+    element("file-suggestions", HTMLDivElement).hidden = model.demo && !demoFile;
+    const demoActions = [];
+    if (demoFile) demoActions.push("show the selected file");
+    if (model.demoQuestion) demoActions.push("ask a test question");
+    element("model-note", HTMLParagraphElement).textContent = !model.demo
+      ? "Agent runs locally · Prompts, conversation, and tool results go to the selected provider."
+      : demoActions.length
+        ? "The offline demo can " + demoActions.join(" or ") + "."
+        : "For the offline demo, enable a file reader or question in vega-punk config and restart.";
     element("workspace-policy", HTMLSpanElement).textContent = model.allowCommands ? (model.allowEdits ? "Host commands + file edits enabled" : "Host commands enabled")
       : model.allowEdits ? "Workspace edits enabled" : "Read-only workspace tools";
     const nextInstance = text(initialized.server_instance_id);

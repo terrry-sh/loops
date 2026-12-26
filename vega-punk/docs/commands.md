@@ -1,7 +1,8 @@
 # Command execution
 
-Vega-punk's terminal and web commands register `bash`, `bash_job`, `monitor`,
-and `run_command` by default on POSIX. Start with a live model to run commands
+Vega-punk's terminal and web commands register only `bash` by default on POSIX.
+Select `bash_job`, `monitor` and `run_command` individually in
+[`vega-punk config`](../README.md#configure-tools). Start with a live model to run commands
 from a task.
 
 ```sh
@@ -9,7 +10,7 @@ just serve --provider anthropic --model YOUR_MODEL_ID
 ```
 
 Use `--no-commands` to disable the command tools, or `--allow-commands` to
-enable them explicitly. Commands run with the host user's filesystem and
+permit the selected commands. Commands run with the host user's filesystem and
 network permissions. Python callers enable the command tools
 through `WorkspacePolicy(allow_commands=True)`. Both frontends display when
 host command execution is enabled.
@@ -58,7 +59,8 @@ without HTML interpretation.
 
 ## Background Bash
 
-Use `background: true` to start a job and get its ID immediately. The job has
+Enable `bash_job` or `monitor` to add the background option. Use
+`background: true` to start a job and get its ID immediately. The job has
 its own execution slot and can keep running while the agent uses Bash in the
 foreground. The default job deadline is one hour. Set `--background-timeout`
 to a positive number of seconds up to 86400. A job can request a shorter

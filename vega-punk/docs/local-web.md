@@ -30,9 +30,10 @@ workspace/port. Workspaces come from the host, not browser-supplied directories.
 `--web-dist /path/to/web/dist` overrides the built asset location. The Python
 wheel does not bundle the web build; deployment must supply that directory.
 
-The CLI enables [Bash and argv command execution](commands.md) by default on
-POSIX and displays host command access in the app. The CLI also enables
-dedicated workspace edits. Use `--no-commands` or `--no-edits` to disable
+The CLI enables only [Bash](commands.md) by default on POSIX and displays
+host command access in the app. Select other tools in
+[`vega-punk config`](../README.md#configure-tools) before launching the server.
+Use `--no-commands` or `--no-edits` to disable
 the corresponding tools. [Workspace edit semantics](workspace-edits.md)
 
 The UI accepts a prompt and optional instructions, shows messages and expandable
@@ -51,8 +52,9 @@ the session list after any outcome. It never retries deletion automatically. If
 reconciliation fails, task input stays disabled until reconnect. Deleting the
 last session clears the transcript; choose New session explicitly to continue.
 
-The **scripted demo model is not an LLM**. It reads the file selected under
-Task context (README.md by default) and returns its contents. **Try a watch
+The **scripted demo** runs locally. Enable `read_file` or `read` to show
+the file selected under Task context (README.md by default). With
+`question` enabled, **Try a watch
 question** starts a separate scripted task that asks a two-choice question and
 waits for a reply, useful for checking the [iPhone and Garmin setup](companion-setup.md).
 Both paths run without API credentials. For live tasks, use `just serve --provider anthropic --model YOUR_MODEL_ID`

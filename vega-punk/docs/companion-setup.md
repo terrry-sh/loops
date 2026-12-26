@@ -16,6 +16,8 @@ uv run --locked --package vega-punk vega-punk serve \
   --web-dist vega-punk/web/dist --companion-port 7441
 ```
 
+Enable `question` in [`vega-punk config`](../README.md#configure-tools)
+before launching the server to use interactive questions.
 The default scripted provider can exercise the whole question flow without
 model credentials. For coding tasks, start Vega with a configured live provider
 such as `--provider anthropic --model YOUR_MODEL_ID`.
