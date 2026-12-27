@@ -119,6 +119,9 @@ def run_status(snapshot: w.Snapshot) -> Status:
         case "cancelled":
             return Status("idle")
         case "completed":
+            # The controller immediately starts the next queued run.
+            if snapshot.follow_ups and not snapshot.follow_ups_paused:
+                return Status("working")
             return Status("done")
         case "failed":
             return Status("error")

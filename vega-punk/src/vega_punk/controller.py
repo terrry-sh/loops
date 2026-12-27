@@ -1308,6 +1308,13 @@ class Controller:
                 event_type in ("run/updated", "tool/updated")
                 and candidate.active_run_id is not None
             )
+            # A follow-up that could not start leaves the queue paused. Publish
+            # that final state, but don't replay it on user edits to the queue.
+            or (
+                event_type == "run/updated"
+                and candidate.follow_ups_paused
+                and data.mutation_id is None
+            )
         ):
             self.on_run_update(candidate)
         for identity, subscription in tuple(self.subscriptions.items()):

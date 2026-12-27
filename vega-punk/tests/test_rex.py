@@ -8,10 +8,14 @@ from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
+from msgspec.structs import replace
+from textual.driver import Driver
+
 from vega_punk import wire as w
 from vega_punk.cli import main
+from vega_punk.controller import Controller
 from vega_punk.demo_model import DemoModel
-from vega_punk.rex import Resume, Rex, Status, trust_rule
+from vega_punk.rex import Resume, Rex, Status, run_status, trust_rule
 from vega_punk.runtime import open_workspace
 from vega_punk.tui import TerminalApp, run_terminal
 
@@ -128,6 +132,25 @@ def snapshot(session, state, *, question=False):
 
 
 class RexStatusTest(IsolatedAsyncioTestCase):
+    def test_follow_up_handoff_and_paused_queue(self):
+        controller = Controller("workspace")
+        reports = []
+        controller.on_run_update = lambda view: reports.append(run_status(view))
+        follow_up = w.FollowUp(
+            follow_up_id="next", text="private task", extensions=w.Extensions()
+        )
+        finished = replace(snapshot("a", "completed"), follow_ups=(follow_up,))
+        data = w.EventData(run=finished.runs[-1])
+        controller._publish(finished, "run/finished", data)
+        self.assertEqual(reports, [Status("working")])
+
+        # If the next run exceeds capacity, the controller pauses the queue.
+        paused = replace(finished, follow_ups_paused=True)
+        controller._publish(paused, "run/updated", data)
+        self.assertEqual(reports, [Status("working"), Status("done")])
+        controller._publish(paused, "run/updated", replace(data, mutation_id="remove"))
+        self.assertEqual(len(reports), 2)
+
     async def test_missing_session_never_displays_another_conversation(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         db = root / "sessions.sqlite"
@@ -212,7 +235,7 @@ class RexStatusTest(IsolatedAsyncioTestCase):
             with patch.object(app, "_write_terminal", frames.append):
                 async with app.run_test(size=(110, 38)) as pilot:
                     self.assertEqual(app.session_id, first)
-                    await controller.mutate(
+                    started = await controller.mutate(
                         w.Start(
                             server_instance_id=controller.instance_id,
                             mutation_id="start",
@@ -227,18 +250,47 @@ class RexStatusTest(IsolatedAsyncioTestCase):
                     async with asyncio.timeout(4):
                         while not app._question_id:
                             await pilot.pause(0.05)
+                        await controller.mutate(
+                            w.UpdateFollowUps(
+                                server_instance_id=controller.instance_id,
+                                mutation_id="queue",
+                                session_id=first,
+                                run_id=started.run_id,
+                                action="add",
+                                input=(w.TextInput(text="private follow-up"),),
+                            )
+                        )
                         app._answer.load_text("private reply")
                         await app.action_send()
                         while Status("done").frame() not in frames:
                             await pilot.pause(0.05)
+                    completed = next(
+                        view
+                        for view in await controller.snapshots()
+                        if view.session_id == first
+                    )
+                    self.assertEqual(
+                        [run.status for run in completed.runs], ["completed"] * 2
+                    )
+                    self.assertEqual(frames.count(Status("done").frame()), 1)
+                    await pilot.pause()
+                    await pilot.click("#saved-runs")
+                    await pilot.click("#fork-selected")
+                    await pilot.pause()
+                    fork = app.session_id
+                    self.assertNotEqual(fork, first)
                     await app.action_new_session()
                     selected = app.session_id
+                    app.post_message(Driver.SignalResume())
+                    await pilot.pause()
                     await pilot.press("ctrl+q")
             self.assertIsNone(controller.on_run_update)
         self.assertNotIn("private", "".join(frames))
         reports = [decode_resume(frame, token) for frame in frames if "]7577;" in frame]
-        self.assertEqual(reports[0]["argv"][-1], first)
-        self.assertEqual(reports[-2]["argv"][-1], selected)
+        self.assertEqual(
+            [report["argv"][-1] for report in reports[:-1]],
+            [first, fork, selected, selected],
+        )
         self.assertEqual(reports[-1]["clear"], "1")
         statuses = [frame for frame in frames if "]7501;" in frame]
         self.assertEqual(

@@ -120,7 +120,8 @@ in another compatible terminal. The web server sends no terminal reports.
 
 Each pane has one `vega-punk` record. A question in any session takes
 priority over running work. One active checklist supplies the percentage
-when its run is the only active one. Cancellation returns the pane to idle.
+when its run is the only active one. Automatic follow-ups keep the pane working
+until the queue finishes or pauses. Cancelling the last run returns it to idle.
 The record excludes prompt text, tool output, session titles and error details.
 For a quick check from another pane, run `rex block ls` and then
 `rex block call -b BLOCK_ID program_status`.
