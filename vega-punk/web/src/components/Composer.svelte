@@ -106,6 +106,7 @@
       {#if view.question}
         <button class="primary" disabled={!s.ready || !answer.trim()} onclick={respond}><Check />Answer</button>
       {:else}
+        {#if !running && !model.demo}<button title="Summarize conversation history" disabled={!s.ready || !view.runs.length} onclick={() => void s.compact()}>Compact</button>{/if}
         {#if canQueue}<button title="Queue next (Alt+Enter)" aria-label="Queue next" disabled={!s.ready || !draft.prompt.trim()} onclick={() => void s.submit("queue")}><ListPlus /><span>Queue next</span></button>{/if}
         <button class="primary send" title={running ? "Steer" : "Send (Enter)"} aria-label={running ? "Steer" : draft.plan ? "Make plan" : "Run task"} disabled={!canSend} onclick={() => void s.submit("send")}>
           {#if running}<span>Steer</span>{/if}<ArrowUp />

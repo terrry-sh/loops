@@ -15,7 +15,7 @@ from vega_punk import wire as w
 
 @dataclass(frozen=True)
 class SavedRunAction:
-    action: Literal["fork", "export", "changes"]
+    action: Literal["fork", "fork_message", "export", "changes"]
     session_id: str
     ordinal: int
 
@@ -55,6 +55,7 @@ class SessionActionsScreen(ModalScreen[SavedRunAction]):
                 if self.changes:
                     yield Button("Changes", id="changes-selected")
                 yield Button("Fork", id="fork-selected")
+                yield Button("Fork message", id="fork-message-selected")
                 yield Button("Export", id="export-selected")
                 yield Button("Close", id="close-saved-runs")
 
@@ -63,6 +64,8 @@ class SessionActionsScreen(ModalScreen[SavedRunAction]):
         ordinal = self.runs.value
         if event.button.id == "changes-selected" and isinstance(ordinal, int):
             self.dismiss(SavedRunAction("changes", self.session_id, ordinal))
+        elif event.button.id == "fork-message-selected" and isinstance(ordinal, int):
+            self.dismiss(SavedRunAction("fork_message", self.session_id, ordinal))
         elif event.button.id in ("fork-selected", "export-selected") and isinstance(
             ordinal, int
         ):
@@ -73,6 +76,49 @@ class SessionActionsScreen(ModalScreen[SavedRunAction]):
                     ordinal,
                 )
             )
+        else:
+            self.dismiss()
+
+
+class ForkMessageScreen(ModalScreen[tuple[str, bool]]):
+    BINDINGS = [Binding("escape", "dismiss", "Close")]
+    DEFAULT_CSS = """
+    ForkMessageScreen { align: center middle; }
+    ForkMessageScreen > Vertical { width: 80; max-width: 100%; height: auto; padding: 1 2; border: round $primary; background: $panel; }
+    """
+
+    def __init__(self, entry: w.ArchivedRun) -> None:
+        super().__init__()
+        choices = []
+        for message in entry.messages:
+            if message.status != "complete":
+                continue
+            label = " ".join(
+                part.text for part in message.parts if isinstance(part, w.TextPart)
+            )
+            choices.append(
+                (
+                    Text(f"{message.role.title()} · " + " ".join(label.split())[:96]),
+                    message.message_id,
+                )
+            )
+        self.messages = Select[str](choices, allow_blank=False, value=choices[-1][1])
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Fork at message")
+            yield self.messages
+            with Horizontal():
+                yield Button("Fork before", id="fork-before")
+                yield Button("Fork after", id="fork-after")
+                yield Button("Close", id="close-message-fork")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id in ("fork-before", "fork-after") and isinstance(
+            self.messages.value, str
+        ):
+            self.dismiss((self.messages.value, event.button.id == "fork-before"))
         else:
             self.dismiss()
 

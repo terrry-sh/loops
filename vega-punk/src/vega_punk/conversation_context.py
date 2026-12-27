@@ -19,12 +19,15 @@ def run_history(
     messages: tuple[w.MessageView, ...],
     tools: dict[str, w.ToolView],
 ) -> tuple[Message, ...]:
-    if run.status != "completed":
+    if run.status != "completed" or run.stop_reason == "compacted":
         return ()
     if (
-        len(messages) < 2
+        not messages
         or messages[0].role != "user"
-        or messages[-1].role != "assistant"
+        or (
+            run.stop_reason != "fork_boundary"
+            and (len(messages) < 2 or messages[-1].role != "assistant")
+        )
     ):
         raise ValueError("Completed run lacks its transcript")
     history: list[Message] = []
@@ -58,7 +61,7 @@ def run_history(
                     call_id, tool.name, tool.output.text, tool.status == "failed"
                 )
             )
-        if index == len(messages) - 1 and calls:
+        if index == len(messages) - 1 and calls and run.stop_reason != "fork_boundary":
             raise ValueError("Completed run ends with pending tools")
         history.append(AssistantMessage(message.message_id, text, tuple(calls)))
         history.extend(results)

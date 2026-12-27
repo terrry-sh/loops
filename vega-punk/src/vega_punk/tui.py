@@ -24,13 +24,14 @@ from vega_punk.controller import (
 )
 from vega_punk.rex import Rex
 from vega_punk.runtime import ModelConfig, open_workspace
-from vega_punk.session_transfer import write_export
+from vega_punk.session_transfer import recent_runs, write_export
 from vega_punk.tui_changes import ChangesScreen
 from vega_punk.tui_inspection import RequestInspectorScreen
 from vega_punk.tui_session_actions import (
     ExportPathScreen,
     FollowUpAction,
     FollowUpsScreen,
+    ForkMessageScreen,
     SavedRunAction,
     SessionActionsScreen,
 )
@@ -148,6 +149,9 @@ class SessionHistoryScreen(ModalScreen[SavedRunAction]):
         self.newer = Button("Newer", id="history-newer", disabled=True)
         self.inspect = Button("Inspect request", id="inspect-archived", disabled=True)
         self.fork = Button("Fork", id="fork-archived", disabled=True)
+        self.fork_message = Button(
+            "Fork message", id="fork-message-archived", disabled=True
+        )
         self.export = Button("Export", id="export-archived", disabled=True)
 
     def compose(self) -> ComposeResult:
@@ -160,6 +164,7 @@ class SessionHistoryScreen(ModalScreen[SavedRunAction]):
                 yield self.newer
                 yield self.inspect
                 yield self.fork
+                yield self.fork_message
                 yield self.export
                 if self.controller.checkpoints:
                     yield Button("Changes", id="changes-archived")
@@ -191,6 +196,9 @@ class SessionHistoryScreen(ModalScreen[SavedRunAction]):
         self.newer.disabled = self.ordinal >= self.last
         self.inspect.disabled = False
         self.fork.disabled = self.export.disabled = False
+        self.fork_message.disabled = (
+            entry.run.status != "completed" or entry.run.stop_reason == "compacted"
+        )
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -214,6 +222,8 @@ class SessionHistoryScreen(ModalScreen[SavedRunAction]):
                     self.ordinal,
                 )
             )
+        elif event.button is self.fork_message and self.run_id is not None:
+            self.dismiss(SavedRunAction("fork_message", self.session_id, self.ordinal))
         elif event.button.id == "changes-archived" and self.run_id:
             self.dismiss(SavedRunAction("changes", self.session_id, self.ordinal))
         elif event.button.id == "close-history":
@@ -298,6 +308,8 @@ class TerminalApp(App[None]):
         self._history = Button("History", id="history", disabled=True)
         self._inspect = Button("Inspect", id="inspect", disabled=True)
         self._session_actions = Button("Runs", id="saved-runs", disabled=True)
+        self._compact = Button("Compact", id="compact", disabled=True)
+        self._compact.display = controller.provider != "demo"
         self._body = Static(transcript(None))
         self._transcript = VerticalScroll(self._body, id="transcript")
         self._status = Static(id="status", markup=False)
@@ -347,6 +359,7 @@ class TerminalApp(App[None]):
             yield self._history
             yield self._inspect
             yield self._session_actions
+            yield self._compact
             yield self._delete
         yield self._transcript
         yield self._follow_up_bar
@@ -403,7 +416,10 @@ class TerminalApp(App[None]):
         switched = previous_id != self.session_id
         if self.rex is not None and switched:
             self.rex.select(self._write_terminal, self.session_id)
-        options = tuple((s.title, s.session_id) for s in reversed(snapshots))
+        options = tuple(
+            ("↳ " + s.title if s.forked_from else s.title, s.session_id)
+            for s in reversed(snapshots)
+        )
         options_changed = options != self._options
         if options_changed:
             self._options = options
@@ -452,6 +468,9 @@ class TerminalApp(App[None]):
         self._inspect.disabled = snapshot is None or not snapshot.runs
         self._session_actions.disabled = (
             storage_failed or snapshot is None or (len(snapshot.runs) <= int(active))
+        )
+        self._compact.disabled = (
+            storage_failed or snapshot is None or active or not snapshot.runs
         )
         self._plan.display = question is None
         self._plan.tooltip = "Use read-only tools for the next task or queued follow-up"
@@ -677,6 +696,59 @@ class TerminalApp(App[None]):
                 self.session_id = result.session_id
             self._show(await self.controller.snapshots())
             return
+        if action.action == "fork_message":
+            snapshot = self._snapshot
+            if snapshot is None or snapshot.session_id != action.session_id:
+                return
+            try:
+                if action.ordinal <= snapshot.archived_runs:
+                    page = await self.controller.history_page(
+                        w.SessionHistory(
+                            session_id=action.session_id, before=action.ordinal + 1
+                        )
+                    )
+                    entry = page.entry
+                else:
+                    entry = next(
+                        (
+                            run
+                            for run in recent_runs(snapshot, action.ordinal)
+                            if run.ordinal == action.ordinal
+                        ),
+                        None,
+                    )
+            except w.ProtocolError as error:
+                self.notify(error.message, severity="error")
+                return
+            if (
+                entry is None
+                or entry.run.status != "completed"
+                or entry.run.stop_reason == "compacted"
+                or not entry.messages
+            ):
+                self.notify("Select a completed conversation run", severity="warning")
+                return
+
+            async def fork(boundary: tuple[str, bool] | None) -> None:
+                if boundary is None:
+                    return
+                message_id, before = boundary
+                result = await self._apply(
+                    w.ForkSession(
+                        server_instance_id=self.controller.instance_id,
+                        mutation_id=uuid4().hex,
+                        session_id=action.session_id,
+                        through=action.ordinal,
+                        message_id=message_id,
+                        before_message=before,
+                    )
+                )
+                if isinstance(result, w.Created):
+                    self.session_id = result.session_id
+                self._show(await self.controller.snapshots())
+
+            await self.push_screen(ForkMessageScreen(entry), fork)
+            return
 
         async def save(filename: str | None) -> None:
             if not filename:
@@ -758,6 +830,23 @@ class TerminalApp(App[None]):
                 snapshot = self._snapshot
                 if snapshot is not None and snapshot.question is not None:
                     await self._answer_pending(snapshot, snapshot.question)
+            case "compact":
+                snapshot = self._snapshot
+                if (
+                    snapshot is not None
+                    and snapshot.active_run_id is None
+                    and self.controller.provider != "demo"
+                ):
+                    await self._apply(
+                        w.Start(
+                            server_instance_id=self.controller.instance_id,
+                            mutation_id=uuid4().hex,
+                            session_id=snapshot.session_id,
+                            expected_seq=snapshot.seq,
+                            input=(w.TextInput(text="/compact"),),
+                        )
+                    )
+                    self._show(await self.controller.snapshots())
             case "history":
                 snapshot = self._snapshot
                 if snapshot is not None and snapshot.archived_runs:

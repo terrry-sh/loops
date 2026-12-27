@@ -8,7 +8,7 @@ from typing import Literal
 
 from vega_punk.background_jobs import BackgroundJobs, BashJob, Monitor
 from vega_punk.discovery import Discovery
-from vega_punk.domain import EXTRA_TOOL_NAMES, ExtraToolName
+from vega_punk.domain import EXTRA_TOOL_NAMES, CompactionSettings, ExtraToolName
 from vega_punk.edit_file import CreateFile, EditFile, WorkspaceFiles
 from vega_punk.patch import Patch
 from vega_punk.planning import UpdatePlan
@@ -31,6 +31,7 @@ class WorkspacePolicy:
     context_window_tokens: int = 32768
     requests_per_minute: int | None = None
     core_tools: frozenset[str] = CORE_TOOLS
+    compaction: CompactionSettings = CompactionSettings()
 
     def __post_init__(self) -> None:
         if "bash" not in self.core_tools or not self.core_tools <= CORE_TOOLS:
@@ -41,6 +42,13 @@ class WorkspacePolicy:
             raise ValueError("Unknown extra tool")
         if not 4096 <= self.context_window_tokens <= 2_000_000:
             raise ValueError("Context window must be between 4096 and 2000000 tokens")
+        if (
+            self.compaction.reserve_tokens is not None
+            and self.compaction.reserve_tokens >= self.context_window_tokens
+        ):
+            raise ValueError(
+                "Compaction reserve must be smaller than the context window"
+            )
         if (
             not math.isfinite(self.command_timeout_seconds)
             or not 0 < self.command_timeout_seconds <= 3600

@@ -82,6 +82,26 @@ class ModelReply:
 
 
 @dataclass(frozen=True, slots=True)
+class CompactionSettings:
+    auto: bool = True
+    reserve_tokens: int | None = None
+    keep_recent_tokens: int = 15000
+
+    def __post_init__(self) -> None:
+        if self.reserve_tokens is not None and self.reserve_tokens < 0:
+            raise ValueError("Compaction reserve must be nonnegative")
+        if self.keep_recent_tokens < 0:
+            raise ValueError("Compaction retention must be nonnegative")
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionCheckpoint:
+    summary: str
+    through_message_id: str
+    through_ordinal: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunRequest:
     prompt: str
     instructions: str = ""
@@ -90,6 +110,9 @@ class RunRequest:
     max_tool_calls_per_reply: int = 16
     context_window_tokens: int | None = None
     output_reserve_tokens: int = 1024
+    compaction: CompactionSettings | None = None
+    checkpoint: CompactionCheckpoint | None = None
+    compact_only: bool = False
 
     def __post_init__(self) -> None:
         if self.max_model_requests < 1 or self.max_tool_calls_per_reply < 1:
@@ -99,6 +122,19 @@ class RunRequest:
             and self.context_window_tokens <= self.output_reserve_tokens
         ):
             raise ValueError("Context window must exceed the output reserve")
+        if self.compaction is not None and self.context_window_tokens is None:
+            raise ValueError("Semantic compaction requires a context window")
+        if (
+            self.compaction is not None
+            and self.compaction.reserve_tokens is not None
+            and self.context_window_tokens is not None
+            and self.compaction.reserve_tokens >= self.context_window_tokens
+        ):
+            raise ValueError(
+                "Compaction reserve must be smaller than the context window"
+            )
+        if self.compact_only and self.compaction is None:
+            raise ValueError("A manual compaction requires compaction settings")
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +152,8 @@ class RunResult:
     model_requests: int
     final_text: str
     usage: ModelUsage = ModelUsage()
+    checkpoint: CompactionCheckpoint | None = None
+    compact_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

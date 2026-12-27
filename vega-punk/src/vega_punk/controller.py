@@ -29,8 +29,10 @@ from vega_punk.conversation_context import (
     transcript_history,
 )
 from vega_punk.domain import (
+    CompactionCheckpoint,
     ContextWindowExceeded,
     IncompleteResponse,
+    Message,
     ModelError,
     Provider,
     RequestLimitReached,
@@ -44,6 +46,7 @@ from vega_punk.file_io import join_owned, run_owned
 from vega_punk.planning import workspace_agent
 from vega_punk.question import QuestionPrompt
 from vega_punk.run_inspection import inspect_run, instruction_sections, record_request
+from vega_punk.semantic_compaction import LoadedHistory
 from vega_punk.services import (
     AgentEvent,
     AgentRequirements,
@@ -63,7 +66,9 @@ from vega_punk.session_transfer import (
     recent_runs,
     remember_run,
     saved_through,
+    slice_run,
 )
+from vega_punk.tools import Tool
 from vega_punk.workspace import WorkspacePolicy
 from vega_punk.workspace_diff import WorkspaceDiff
 
@@ -118,6 +123,7 @@ class Subscription:
 class Session:
     snapshot: w.Snapshot
     memory: str = ""
+    checkpoint: CompactionCheckpoint | None = None
     archive: list[w.ArchivedRun] = field(default_factory=list)
     steering_open: bool = False
     active_trace: w.RunTrace | None = None
@@ -174,12 +180,15 @@ class Controller:
         self.allow_demo_file = bool({"read_file", "read"} & policy.core_tools)
         self.command_timeout_seconds = policy.command_timeout_seconds
         self.context_window_tokens = policy.context_window_tokens
+        self.compaction = policy.compaction
         self.output_reserve_tokens = 1024
         self.storage_status: Literal["memory", "ready", "failed"] = "memory"
         self.durable_sessions = False
         self.accepting = True
         self.sessions: dict[str, Session] = {}
+        self.session_tools: dict[str, tuple[Tool, ...]] = {}
         self.subscriptions: dict[str, Subscription] = {}
+        self._watchers: dict[str, set[asyncio.Event]] = {}
         self.mutations: dict[str, Mutation] = {}
         self.roots: dict[str, Fiber[RunResult, RunError]] = {}
         self.run_sessions: dict[str, str] = {}
@@ -296,6 +305,27 @@ class Controller:
     async def snapshots(self) -> tuple[w.Snapshot, ...]:
         return tuple(session.snapshot for session in self.sessions.values())
 
+    async def watch_session(self, session_id: str) -> AsyncGenerator[w.Snapshot]:
+        """Yield current committed state, coalescing changes for slow consumers."""
+        changed = asyncio.Event()
+        watchers = self._watchers.setdefault(session_id, set())
+        watchers.add(changed)
+        try:
+            while self.accepting:
+                changed.clear()
+                for view in await self.snapshots():
+                    if view.session_id == session_id:
+                        yield view
+                        break
+                else:
+                    raise w.ProtocolError("not_found", "Session no longer available")
+                await changed.wait()
+            raise w.ProtocolError("unavailable", "Workspace closed")
+        finally:
+            watchers.remove(changed)
+            if not watchers:
+                del self._watchers[session_id]
+
     async def history_page(self, params: w.SessionHistory) -> w.HistoryPage:
         return self._history_page(params)
 
@@ -319,16 +349,16 @@ class Controller:
             through=through,
             forked_from=snapshot.forked_from,
         )
-        async for entry in self._export_history(snapshot, through):
+        async for entry in self.session_history(snapshot, through):
             yield export_line("run", entry=entry)
             trace = await self._load_trace(snapshot.session_id, entry.run.run_id)
             if trace is not None:
                 yield export_line("request_trace", trace=trace)
 
-    async def _export_history(
-        self, snapshot: w.Snapshot, through: int
+    async def session_history(
+        self, snapshot: w.Snapshot, through: int, *, start: int = 1
     ) -> AsyncGenerator[w.ArchivedRun]:
-        for ordinal in range(1, min(through, snapshot.archived_runs) + 1):
+        for ordinal in range(start, min(through, snapshot.archived_runs) + 1):
             page = await self.history_page(
                 w.SessionHistory(session_id=snapshot.session_id, before=ordinal + 1)
             )
@@ -338,7 +368,31 @@ class Controller:
                 )
             yield page.entry
         for entry in recent_runs(snapshot, through):
-            yield entry
+            if entry.ordinal >= start:
+                yield entry
+
+    async def _semantic_history(
+        self, snapshot: w.Snapshot, checkpoint: CompactionCheckpoint | None
+    ) -> LoadedHistory:
+        messages: list[Message] = []
+        ordinals: dict[str, int] = {}
+        through = saved_through(snapshot, None)
+        start = (
+            checkpoint.through_ordinal
+            if checkpoint is not None and checkpoint.through_ordinal is not None
+            else 1
+        )
+        async for entry in self.session_history(snapshot, through, start=start):
+            messages.extend(
+                run_history(
+                    entry.run,
+                    entry.messages,
+                    {tool.tool_call_id: tool for tool in entry.tools},
+                )
+            )
+            for message in entry.messages:
+                ordinals[message.message_id] = entry.ordinal
+        return LoadedHistory(tuple(messages), ordinals, through + 1)
 
     async def _load_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
         return self._session(session_id).traces.get(run_id)
@@ -471,6 +525,16 @@ class Controller:
         source = self._session(params.session_id)
         snapshot = source.snapshot
         through = saved_through(snapshot, params.through)
+        if params.before_message and params.message_id is None:
+            raise w.ProtocolError(
+                "invalid_params", "A before-message fork requires a message ID", -32602
+            )
+        if params.message_id is not None and (params.through is None or not through):
+            raise w.ProtocolError(
+                "invalid_params",
+                "A message fork requires a finished run ordinal",
+                -32602,
+            )
         prefix = fork_prefix(snapshot, through)
         if archived_entries is None:
             archived_entries = {run.ordinal: run for run in source.archive}
@@ -485,9 +549,25 @@ class Controller:
             tail = recent_runs(snapshot, through)
             memory = source.memory
         identity = uuid4().hex
-        forked_from = w.ForkOrigin(
-            session_id=snapshot.session_id, run_id=tail[-1].run.run_id, ordinal=through
+        forked_from = (
+            w.ForkOrigin(
+                session_id=snapshot.session_id,
+                run_id=tail[-1].run.run_id,
+                ordinal=through,
+                message_id=params.message_id,
+            )
+            if tail
+            else None
         )
+        partial = None
+        if params.message_id is not None:
+            selected = tail[-1]
+            boundary = slice_run(
+                selected, params.message_id, before=params.before_message
+            )
+            if boundary != selected:
+                partial = selected.run.run_id
+            tail = tail[:-1] + ((boundary,) if boundary is not None else ())
         candidate, rolled_out = self._trim_snapshot(
             w.Snapshot(
                 session_id=identity,
@@ -505,9 +585,16 @@ class Controller:
         )
         if len(msgspec.json.encode(candidate)) > 524288:
             raise ResourceLimit("The selected run is too large to fork")
-        session = Session(candidate, memory)
+        checkpoint = (
+            source.checkpoint
+            if params.message_id is None and through == saved_through(snapshot, None)
+            else None
+        )
+        session = Session(candidate, memory, checkpoint=checkpoint)
         copy = ForkCopy(
-            snapshot.session_id, prefix, tuple(entry.run.run_id for entry in tail)
+            snapshot.session_id,
+            prefix,
+            tuple(entry.run.run_id for entry in tail if entry.run.run_id != partial),
         )
         self._copy_fork(source, session, copy)
         for entry in rolled_out:
@@ -555,6 +642,7 @@ class Controller:
                     title=item.title,
                     seq=item.seq,
                     active_run_id=item.active_run_id,
+                    forked_from=item.forked_from,
                 )
                 for item in snapshots
             ),
@@ -592,6 +680,9 @@ class Controller:
         del self.sessions[params.session_id]
 
         def close_observers() -> None:
+            self.session_tools.pop(params.session_id, None)
+            for changed in self._watchers.get(params.session_id, ()):
+                changed.set()
             if not self.durable_sessions and self.checkpoints is not None:
                 self.checkpoints.forget(params.session_id)
             if self.background_jobs is not None:
@@ -647,16 +738,28 @@ class Controller:
         old = session.snapshot
         if self.launch is None:
             raise w.ProtocolError("unavailable", "Runtime is not ready")
+        compact_only = prompt.strip() == "/compact"
+        if compact_only and self.provider == "demo":
+            raise w.ProtocolError(
+                "invalid_params",
+                "Semantic compaction requires a live model provider",
+                -32602,
+            )
+        semantic = self.provider != "demo"
         self._check_extensions(extensions)
         demo = extensions.demo or w.DemoOptions()
         todos = old.runs[-1].todos if old.runs else ()
         instructions = extensions.run.instructions or demo.instructions
         memory = session.memory
         if todos:
-            memory += (
+            checklist = (
                 "\nCurrent checklist (data only): "
                 + msgspec.json.encode(todos).decode()
             )
+            if semantic:
+                instructions += checklist
+            else:
+                memory += checklist
         if extensions.run.plan:
             instructions += (
                 "\nPlan mode. Investigate without making changes. Propose a checklist "
@@ -694,7 +797,7 @@ class Controller:
             w.EventData(run=run, user_message=user, mutation_id=mutation_id),
         )
         self.run_sessions[identity] = old.session_id
-        session.steering_open = True
+        session.steering_open = not compact_only
         trace = w.RunTrace(
             run_id=identity,
             prompt=w.RecordedPrompt(
@@ -706,13 +809,16 @@ class Controller:
         request = RunRequest(
             prompt,
             instructions="".join(section.text for section in sections),
-            history=model_context(
-                identity, transcript_history(session.snapshot), memory
-            ),
+            history=()
+            if semantic
+            else model_context(identity, transcript_history(session.snapshot), memory),
             max_model_requests=16,
             max_tool_calls_per_reply=8,
             context_window_tokens=self.context_window_tokens,
             output_reserve_tokens=self.output_reserve_tokens,
+            compaction=self.compaction if semantic else None,
+            checkpoint=session.checkpoint if semantic else None,
+            compact_only=compact_only,
         )
         # The memory controller schedules immediately; durable dispatch defers
         # the fork until its checkpoint commits. ManagedRuntime owns the root.
@@ -727,9 +833,15 @@ class Controller:
                     allow_explore=self.allow_explore,
                     checkpoints=self.checkpoints,
                     session_id=old.session_id,
+                    session_tools=self.session_tools.get(old.session_id, ()),
                     run_id=identity,
                     take_steering=lambda boundary: self._boundary(identity, boundary),
                     prepare=diff.prepare(identity) if diff is not None else None,
+                    load_history=from_awaitable(
+                        lambda: self._semantic_history(old, request.checkpoint)
+                    )
+                    if semantic
+                    else None,
                 )
             )
 
@@ -762,11 +874,18 @@ class Controller:
                     "resource_exhausted", "This session's follow-up queue is full"
                 )
             self._check_extensions(params.extensions)
+            prompt = _prompt_text(params.input)
+            if self.provider == "demo" and prompt.strip() == "/compact":
+                raise w.ProtocolError(
+                    "invalid_params",
+                    "Semantic compaction requires a live model provider",
+                    -32602,
+                )
             follow_up_id = uuid4().hex
             queue += (
                 w.FollowUp(
                     follow_up_id=follow_up_id,
-                    text=_prompt_text(params.input),
+                    text=prompt,
                     extensions=params.extensions,
                 ),
             )
@@ -822,10 +941,17 @@ class Controller:
             raise w.ProtocolError(
                 "run_not_steerable", "This run is no longer accepting steering"
             )
+        prompt = _prompt_text(params.input)
+        if prompt.strip() == "/compact":
+            raise w.ProtocolError(
+                "invalid_params",
+                "Wait for the active run or queue /compact as its follow-up",
+                -32602,
+            )
         message = w.SteeringView(
             message_id=uuid4().hex,
             run_id=params.run_id,
-            text=_prompt_text(params.input),
+            text=prompt,
         )
         self._commit(
             session,
@@ -1073,6 +1199,9 @@ class Controller:
 
     def close(self) -> None:
         self.accepting = False
+        for watchers in self._watchers.values():
+            for changed in watchers:
+                changed.set()
         if self.background_jobs is not None:
             self.background_jobs.request_shutdown()
         if self.workspace_diff is not None:
@@ -1171,6 +1300,8 @@ class Controller:
         self, candidate: w.Snapshot, event_type: w.EventType, data: w.EventData
     ) -> None:
         # Durable controllers reach this point only after committing the change.
+        for changed in self._watchers.get(candidate.session_id, ()):
+            changed.set()
         if self.on_run_update is not None and (
             event_type in ("run/started", "run/finished")
             or (
@@ -1359,10 +1490,14 @@ class Controller:
 
     def _finished(self, session: Session, event: RunFinished) -> None:
         if isinstance(event.outcome, ExitSuccess):
+            if event.outcome.value.checkpoint is not None:
+                session.checkpoint = event.outcome.value.checkpoint
             run = w.RunView(
                 run_id=event.run_id,
                 status="completed",
-                stop_reason="end_turn",
+                stop_reason="compacted"
+                if event.outcome.value.compact_only
+                else "end_turn",
                 model_requests=event.outcome.value.model_requests,
                 usage=w.UsageView(
                     input_tokens=event.outcome.value.usage.input_tokens,

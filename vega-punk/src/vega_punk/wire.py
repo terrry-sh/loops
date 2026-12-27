@@ -65,7 +65,9 @@ class ForkSession(Record, frozen=True, kw_only=True):
     server_instance_id: Id
     mutation_id: Id
     session_id: Id
-    through: Annotated[int, msgspec.Meta(ge=1, le=9007199254740991)]
+    through: Annotated[int, msgspec.Meta(ge=1, le=9007199254740991)] | None = None
+    message_id: Id | None = None
+    before_message: bool = False
 
 
 class ExportSession(Record, frozen=True, kw_only=True):
@@ -274,6 +276,7 @@ class ForkOrigin(Record, frozen=True, kw_only=True):
     session_id: Id
     run_id: Id
     ordinal: Seq
+    message_id: Id | None = None
 
 
 class Snapshot(Record, frozen=True, kw_only=True):
@@ -356,6 +359,7 @@ class RequestDelta(Record, frozen=True, kw_only=True, omit_defaults=True):
     tools: tuple[InspectedTool, ...] | None = None
     keep_messages: int | None = None
     context: ContextView | None = None
+    instructions: str | None = None
 
 
 class RunTrace(Record, frozen=True, kw_only=True):
@@ -370,6 +374,7 @@ class InspectedRequest(Record, frozen=True, kw_only=True):
     messages: tuple[InspectedMessage, ...]
     tools: tuple[InspectedTool, ...]
     context: ContextView | None = None
+    instructions: str | None = None
 
 
 class RunInspection(Record, frozen=True, kw_only=True):
@@ -393,6 +398,7 @@ class SessionSummary(Record, frozen=True, kw_only=True):
     workspace_id: str
     seq: int
     active_run_id: str | None
+    forked_from: ForkOrigin | None = None
     title: str
 
 

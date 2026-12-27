@@ -25,15 +25,32 @@ run IDs and excerpts from both recent and archived runs. Pass `next_before` as
 the next request's `before` to continue through older history. The tool uses
 the existing session store, including sessions saved before it was introduced.
 
-New turns start with complete retained successful runs and up to 8 KiB of
-older excerpts. Before each model call, the agent estimates input tokens,
-including instructions and tools, and reserves the configured model output.
-The CLI defaults to a 32,768-token context window. Set `--context-window` for
-the model in use. Compaction retains the task and latest exchange, replaces
-older messages with local excerpts, and can shorten a large tool result in the
-model request. Keeping each tool call with its results preserves correlation.
-The full original transcript stays in storage. The request inspector shows
-which projection reached the model and its estimated token budget.
+Live sessions reconstruct the conversation from completed runs, independent of
+live-view archive rotation. Before each model call, the agent estimates input
+tokens, including instructions and tool schemas, and reserves the configured
+model output. The CLI defaults to a 32,768-token context window; set
+`--context-window` for the model in use.
+
+Automatic semantic compaction starts when estimated input exceeds the context
+window minus the larger of the compaction reserve and the output reserve. The
+default compaction reserve is 15% of the window with a minimum of 16,384 tokens,
+capped at half the window. Use `--compaction-reserve` to choose a token count
+and `--compaction-keep-recent` to choose the recent conversation budget (15,000
+tokens by default, reduced as needed to leave room for the summary). The
+summarizer makes tool-free requests using the session's model, passes the
+previous summary and the newly selected conversation prefix, and retains full
+recent message/tool-result groups. Long inputs are summarized in bounded chunks.
+The summary and the last covered message and run ordinal checkpoint with the
+successful run. Subsequent requests load from that boundary and summarize only
+newly covered history. Failed or cancelled runs leave the prior checkpoint
+available. Summary requests share the request budget and rate limiter.
+
+Use `/compact` or **Compact** while idle to summarize all conversation since
+the preceding checkpoint. `--no-auto-compaction` keeps manual compaction
+available. The offline scripted demo retains its local excerpt projection.
+Live requests may shorten oversized tool results at the hard context limit;
+original observations remain available in the archive. The request inspector
+records both the summarization requests and the conversation projections.
 
 Each new run records its instruction sections, then saves the input of each
 prepared model request before calling the adapter. Later requests store only
@@ -55,6 +72,14 @@ contains the transcript and request inspections through that run and records
 its source session and run. Pending follow-ups stay in the source session.
 Forking copies session history, and both sessions still use the same workspace
 files.
+
+For finer-grained branching, choose **Fork message** in the terminal or **Fork
+before** / **Fork after** on a browser message. Each included assistant tool
+call keeps its complete results. A partial run has a `fork_boundary` outcome;
+its request inspection is omitted because the original may contain later work.
+A full-session fork can inherit the existing semantic summary. A message fork
+reconstructs its context from the selected prefix, and may compact that prefix
+when the next task starts.
 
 Export through a finished run to download a versioned JSONL file. It contains a
 session header, each included run with its messages and tool results, and any

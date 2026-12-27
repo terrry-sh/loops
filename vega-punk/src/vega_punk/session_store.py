@@ -18,6 +18,7 @@ from vega_punk import wire as w
 from vega_punk.conversation_context import MAX_MEMORY_BYTES, transcript_history
 from vega_punk.domain import (
     AssistantMessage,
+    CompactionCheckpoint,
     Message,
     Provider,
     ToolCall,
@@ -97,6 +98,7 @@ class SavedSession(Record, frozen=True, kw_only=True):
     snapshot: w.Snapshot
     history: tuple[SavedMessage, ...]
     memory: str = ""
+    checkpoint: CompactionCheckpoint | None = None
 
 
 class Checkpoint(Record, frozen=True, kw_only=True):
@@ -256,6 +258,25 @@ def validate_session(session: SavedSession) -> None:
         session.memory and not snapshot.archived_runs
     ):
         raise ValueError("Invalid retained conversation excerpts")
+    checkpoint = session.checkpoint
+    if checkpoint is not None:
+        if not checkpoint.summary.strip() or not checkpoint.through_message_id:
+            raise ValueError("Invalid semantic compaction checkpoint")
+        ordinal = checkpoint.through_ordinal
+        if ordinal is not None:
+            if not 1 <= ordinal <= snapshot.archived_runs + len(snapshot.runs):
+                raise ValueError("Compaction boundary refers to a missing run")
+            if ordinal > snapshot.archived_runs:
+                run = snapshot.runs[ordinal - snapshot.archived_runs - 1]
+                boundary_message = messages.get(checkpoint.through_message_id)
+                if (
+                    run.status != "completed"
+                    or boundary_message is None
+                    or boundary_message.run_id != run.run_id
+                ):
+                    raise ValueError(
+                        "Compaction boundary refers to a missing completed message"
+                    )
 
 
 def recover_session(session: SavedSession) -> SavedSession:
@@ -306,6 +327,7 @@ def recover_session(session: SavedSession) -> SavedSession:
         ),
         history=session.history,
         memory=session.memory,
+        checkpoint=session.checkpoint,
     )
     validate_session(recovered)
     return recovered

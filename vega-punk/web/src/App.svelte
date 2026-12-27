@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { Activity, ArrowRight, ChevronRight, CirclePlus, Command, FileDiff, Folder, History, KeyRound, LockKeyhole, MessageSquare, Monitor, Moon, PanelLeft, Plus, RefreshCw, Search, SquarePen, Sun, Trash2, X } from "@lucide/svelte";
+  import { Activity, ArrowRight, ChevronRight, CirclePlus, Command, FileDiff, Folder, GitFork, History, KeyRound, LockKeyhole, MessageSquare, Monitor, Moon, PanelLeft, Plus, RefreshCw, Search, SquarePen, Sun, Trash2, X } from "@lucide/svelte";
   import { session as s, stored } from "./state/session.svelte";
   import type { Snapshot } from "./client/protocol";
   import Composer from "./components/Composer.svelte";
@@ -22,6 +22,9 @@
   let sticky = $state(true);
   let index = $state(0);
   let available = $derived([...s.sessions].reverse());
+  let selectedRow = $derived(s.sessions.find(row => row.session_id === s.selected));
+  let parent = $derived(s.sessions.find(row => row.session_id === selectedRow?.parent_id));
+  let children = $derived(s.sessions.filter(row => row.parent_id === s.selected));
   let commands = $derived([
     { title: "New session", run: () => create() },
     { title: "Toggle sidebar", run: () => sidebar = !sidebar },
@@ -153,7 +156,7 @@
           <nav aria-label="Sessions" class="sessions">
             {#each available.filter(row => matches(row.title, query)) as row (row.session_id)}
               <button class={{chosen: s.selected === row.session_id}} title={row.title} disabled={!s.ready} onclick={() => select(row.session_id)}>
-                <MessageSquare /><span class="clip">{row.title}</span>
+                {#if row.parent_id}<GitFork />{:else}<MessageSquare />{/if}<span class="clip">{row.title}</span>
                 {#if row.active}<span class="dot working"></span>{/if}
               </button>
             {:else}<small>{query ? "No matching sessions" : "No sessions yet"}</small>{/each}
@@ -172,6 +175,10 @@
             <details class="options" bind:this={options}>
               <summary aria-label="Session menu" title="Session menu">•••</summary>
               <div class="menu">
+                {#if parent}<button onclick={() => { options!.open = false; select(parent!.session_id); }}><GitFork />Parent session</button>{/if}
+                {#each children as child (child.session_id)}
+                  <button title={child.title} onclick={() => { options!.open = false; select(child.session_id); }}><GitFork /><span class="clip">{child.title}</span></button>
+                {/each}
                 {#if s.current.archived_runs && s.has("session_history")}
                   <button onclick={() => { options!.open = false; s.show("History"); }}><History />History</button>
                 {/if}

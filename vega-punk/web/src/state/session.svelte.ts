@@ -199,14 +199,21 @@ class Session {
     if (method === "session/create" || method === "session/fork") void this.refresh();
   }
 
-  async create(through?: number) {
+  async create(through?: number, messageId?: string, before = false) {
+    const parentId = this.selected;
     const result = through === undefined
       ? await this.mutate("session/create", { workspace_id: "workspace" })
-      : await this.mutate("session/fork", { session_id: this.selected, through });
+      : await this.mutate("session/fork", { session_id: this.selected, through, ...(messageId ? { message_id: messageId, before_message: before } : {}) });
     if (!result) return;
     const id = text(result.session_id);
-    this.sessions.push({ session_id: id, title: "New session", active: false });
+    this.sessions.push({ session_id: id, title: "New session", active: false, ...(through !== undefined ? {parent_id: parentId} : {}) });
     this.select(id);
+  }
+
+  async compact() {
+    const view = this.current;
+    if (!view || view.active_run_id || this.model?.demo) return;
+    await this.mutate("run/start", { session_id: view.session_id, expected_seq: view.seq, input: [{ type: "text", text: "/compact" }] });
   }
 
   async remove(target: Snapshot) {

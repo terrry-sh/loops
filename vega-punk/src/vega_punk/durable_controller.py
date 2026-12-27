@@ -92,7 +92,9 @@ class DurableController(Controller):
             project_instructions=project_instructions,
         )
         controller.sessions = {
-            record.snapshot.session_id: Session(record.snapshot, record.memory)
+            record.snapshot.session_id: Session(
+                record.snapshot, record.memory, checkpoint=record.checkpoint
+            )
             for record in recovered
         }
         return controller
@@ -379,4 +381,5 @@ class DurableController(Controller):
                 )
             ),
             memory=session.memory,
+            checkpoint=session.checkpoint,
         )

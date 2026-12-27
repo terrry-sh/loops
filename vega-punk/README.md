@@ -2,7 +2,8 @@
 
 Vega-punk runs model and tool requests in an Eppect-managed workspace. Use the
 Python package `vega_punk` to embed the headless agent, `vega-punk tui` to work
-in a terminal, or `vega-punk serve` to host the web frontend. The workspace
+in a terminal, `vega-punk serve` to host the web frontend, or `vega-punk acp`
+to connect an editor. The workspace
 resolves Eppect from `../eppect`.
 
 Follow the [workspace setup](../README.md#run-vega-punk) for the browser build.
@@ -25,7 +26,7 @@ with Ctrl+C. Use `config --no-open` to print the private link without
 opening a browser. The editor ships with the Python package and runs
 independently of the Svelte frontend.
 
-Restart `tui` or `serve` to pick up changes. Both commands read
+Restart `tui`, `serve` or `acp` to pick up changes. All three commands read
 `$XDG_CONFIG_HOME/vega-punk/tools.json` or `~/.config/vega-punk/tools.json`
 for all workspaces. The file contains only the enabled names. Python
 embedders continue to supply their own `WorkspacePolicy`.
@@ -66,6 +67,49 @@ undelivered.
 Use **Queue next** or **Alt+Enter** to add a separate follow-up while the current
 task is running. Follow-ups run in order after success. A stop, failure, or
 restart pauses unstarted follow-ups so you can resume or remove them.
+
+## Agent Client Protocol
+
+Configure your ACP client to launch `vega-punk acp`. The process speaks
+[ACP v1 over stdio](https://agentclientprotocol.com/protocol/v1/transports).
+Use the absolute path to the installed executable if your editor has a
+different PATH. For example, add this entry to
+[Zed's settings](https://zed.dev/docs/ai/external-agents) for an offline demo.
+
+```json
+{
+  "agent_servers": {
+    "Vega-punk": {
+      "type": "custom",
+      "command": "vega-punk",
+      "args": ["acp", "--no-commands", "--no-edits"]
+    }
+  }
+}
+```
+
+Enable `read_file` in `vega-punk config` to see a demo tool call. For live
+work, append `--provider anthropic --model YOUR_MODEL_ID` or the equivalent
+Copilot flags as separate arguments and supply the provider credentials in
+the editor's environment. The agent uses the CLI tool policy. With commands
+enabled, the client can also supply stdio MCP servers that run as your user.
+Their tools belong to the session that requested them. `--no-commands`
+rejects sessions that request MCP subprocesses.
+
+One process serves multiple conversations in one workspace. The client supplies
+an absolute working directory. Pass `--root` to pin it. The client can list and
+reload saved sessions, send text and resource references, receive streamed
+replies, tool results and checklists, and cancel an active prompt. Interactive
+questions are disabled in ACP. The session database is shared with the other
+frontends and allows one process at a time. Use `--state-file` for a separate
+database or `--ephemeral` for temporary sessions.
+
+ACP clients can also resume a session without transcript replay and fork its
+finished conversation history. Clients advertising the draft ACP cursor
+capability receive before/after message cursors and can request a fork at one
+of those boundaries. Live providers advertise `/compact` in the ACP command
+list. Cursor-based forks use the same durable session operations as the TUI and
+browser.
 
 ## Rex multiplexer
 
@@ -176,6 +220,29 @@ new session or export a JSONL copy through that point. In the terminal, use
 
 Model requests compact their input when estimated token usage reaches the
 configured budget. Set `--context-window` for the model you are using.
+Live providers use incremental LLM-generated summaries. Vega-punk preserves
+recent exchanges and updates the previous summary as the conversation grows.
+Use `/compact` or the **Compact** button in an idle session to summarize the
+current history on demand. The same command is available through ACP.
+
+Choose the automatic compaction threshold and recent-history budget at launch:
+
+```sh
+vega-punk tui --provider anthropic --model YOUR_MODEL_ID \
+  --context-window 200000 --compaction-reserve 30000 \
+  --compaction-keep-recent 20000
+```
+
+By default, the reserve is 15% of the context window, with a minimum of
+16,384 tokens capped at half the window. It never reduces the space reserved
+for the configured model output. `--compaction-keep-recent` defaults to 15,000
+tokens. Smaller windows may retain fewer tokens. `--no-auto-compaction` turns
+off automatic summaries while keeping manual compaction available.
+
+In **Runs** or **History**, select **Fork message** and choose whether to fork
+before or after a message. The browser exposes the same actions on completed
+messages. The new session retains the selected prefix and records its origin;
+the session selector and browser parent/child navigation let you switch branches.
 [Session storage and backups](docs/session-persistence.md)
 
 Use **Inspect request** on a run in the browser or **Inspect** in the terminal

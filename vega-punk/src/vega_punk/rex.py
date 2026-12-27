@@ -28,6 +28,7 @@ def trust_rule(executable: Path, cwd: Path) -> str:
         "allow-commands",
         "no-commands",
         "no-webfetch",
+        "no-auto-compaction",
     )
     options = (
         "rex",
@@ -37,6 +38,8 @@ def trust_rule(executable: Path, cwd: Path) -> str:
         "model",
         "max-tokens",
         "context-window",
+        "compaction-reserve",
+        "compaction-keep-recent",
         "requests-per-minute",
         "model-timeout",
         "command-timeout",

@@ -41,11 +41,12 @@ export function inspect(result: Record<string, unknown>) {
   const format = request?.format ? " · " + (labels[text(request.format)] ?? text(request.format)) : "";
   body.push(node("p", text(prompt.provider) + " / " + text(prompt.model) + format));
 
-  const combined = sections.map(section => text(section.text)).join("");
+  const combined = request?.instructions != null ? text(request.instructions) : sections.map(section => text(section.text)).join("");
   const instructions = details("System instructions", node("pre", combined || "No system instructions were set."));
   instructions.open = true;
   body.push(instructions);
-  if (sections.length) body.push(details("Instruction sources", ...sections.map(section => {
+  if (request?.instructions != null) body.push(node("p", "Source · Semantic compaction"));
+  else if (sections.length) body.push(details("Instruction sources", ...sections.map(section => {
     const source = text(section.source);
     return details(labels[source] ?? source, node("pre", text(section.text)));
   })));

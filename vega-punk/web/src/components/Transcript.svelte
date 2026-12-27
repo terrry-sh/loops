@@ -56,6 +56,12 @@
           <Copy text={msg.parts.map(p => p.type === "text" ? p.text : "").join("\n")} />
         {/if}
       </div>
+      {#if !active && run.status === "completed" && run.stop_reason !== "compacted" && msg.status === "complete" && s.has("session_fork")}
+        <div class={{row: true, "message-actions": true, "user-actions": msg.role === "user"}}>
+          <button title="Fork before this message" disabled={!s.ready} onclick={() => void s.create(ordinal, msg.message_id, true)}><GitFork />Fork before</button>
+          <button title="Fork after this message" disabled={!s.ready} onclick={() => void s.create(ordinal, msg.message_id)}><GitFork />Fork after</button>
+        </div>
+      {/if}
     {/each}
     {#if run.plan || run.todos.length}
       <div class="checklist">
@@ -86,3 +92,9 @@
     </div>
   </article>
 {/each}
+
+<style>
+  .message-actions { margin: -0.35rem 0 0.6rem; }
+  .message-actions.user-actions { justify-content: flex-end; }
+  .message-actions button { font-size: 0.75rem; opacity: 0.85; }
+</style>

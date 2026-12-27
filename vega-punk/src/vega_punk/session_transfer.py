@@ -49,6 +49,55 @@ def recent_runs(snapshot: w.Snapshot, through: int) -> tuple[w.ArchivedRun, ...]
     )
 
 
+def slice_run(
+    entry: w.ArchivedRun, message_id: str, *, before: bool
+) -> w.ArchivedRun | None:
+    """Copy a safe message boundary, including every completed tool observation."""
+    index = next(
+        (
+            i
+            for i, message in enumerate(entry.messages)
+            if message.message_id == message_id
+        ),
+        None,
+    )
+    if index is None:
+        raise w.ProtocolError(
+            "not_found", "Message does not belong to the selected run"
+        )
+    if entry.run.stop_reason == "compacted":
+        raise w.ProtocolError(
+            "invalid_params", "Fork the finished compaction run as a whole", -32602
+        )
+    messages = entry.messages[: index + int(not before)]
+    if not messages:
+        return None
+    if messages == entry.messages and entry.run.status == "completed":
+        return entry
+    identities = {message.message_id for message in messages}
+    tools = tuple(tool for tool in entry.tools if tool.message_id in identities)
+    run = msgspec.structs.replace(
+        entry.run,
+        status="completed",
+        stop_reason="fork_boundary",
+        error=None,
+        usage=None,
+        model_requests=None,
+        todos=(),
+    )
+    try:
+        run_history(run, messages, {tool.tool_call_id: tool for tool in tools})
+    except (KeyError, ValueError) as error:
+        raise w.ProtocolError(
+            "invalid_params",
+            "The selected boundary contains incomplete tool work",
+            -32602,
+        ) from error
+    return msgspec.structs.replace(
+        entry, run=run, messages=messages, tools=tools, steering=()
+    )
+
+
 def fork_prefix(snapshot: w.Snapshot, through: int) -> int:
     # Keep the last 12 runs of an archived fork available as its initial live tail.
     return (

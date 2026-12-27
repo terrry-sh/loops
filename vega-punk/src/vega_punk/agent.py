@@ -7,9 +7,14 @@ from uuid import uuid4
 
 from eppect import Effect, Exit, fail, for_each
 
-from vega_punk.context_budget import fit_context
+from vega_punk.context_budget import (
+    estimate_request_tokens,
+    fit_context,
+    fixed_request_tokens,
+)
 from vega_punk.domain import (
     AssistantMessage,
+    ContextBudget,
     ContextWindowExceeded,
     IncompleteResponse,
     InvalidModelReply,
@@ -26,6 +31,15 @@ from vega_punk.domain import (
     UserMessage,
 )
 from vega_punk.effects import Gen, fn
+from vega_punk.semantic_compaction import (
+    LoadedHistory,
+    auto_threshold,
+    limit_tool_results,
+    projected,
+    select_prefix,
+    summarize,
+    tail_after,
+)
 from vega_punk.services import (
     AgentRequirements,
     DescribedModel,
@@ -71,6 +85,7 @@ def run_agent(
     take_steering: TakeSteering | None = None,
     prepare: Effect[None] | None = None,
     additional_usage: Callable[[], ModelUsage] | None = None,
+    load_history: Effect[LoadedHistory] | None = None,
 ) -> Gen[RunResult, RunError, AgentRequirements]:
     """Each execution gets fresh identities, conversation state, and a generator."""
     identity = run_id or uuid4().hex
@@ -82,7 +97,7 @@ def run_agent(
         return emit(RunFinished(identity, outcome))
 
     # Effect finalization protects terminal delivery during cancellation.
-    run = _run(request, state, take_steering, prepare)
+    run = _run(request, state, take_steering, prepare, load_history)
     if additional_usage is not None:
         run = run.map(
             lambda result: replace(result, usage=result.usage.add(additional_usage()))
@@ -96,15 +111,52 @@ def _run(
     state: _State,
     take_steering: TakeSteering | None,
     prepare: Effect[None] | None,
+    load_history: Effect[LoadedHistory] | None,
 ) -> Gen[RunResult, RunError, AgentRequirements]:
     yield from emit(RunStarted(state.run_id))
+    loaded: LoadedHistory | None = None
+    if load_history is not None:
+        loaded = yield from load_history
+        request = replace(request, history=loaded.messages)
+        state = replace(state, messages=loaded.messages + state.messages[-1:])
+    checkpoint = request.checkpoint
+    compaction_requests = 0
+    if request.compact_only:
+        tail = tail_after(request.history, checkpoint)
+        if tail:
+            compacted = yield from summarize(
+                tail, checkpoint, request, request.max_model_requests, state.run_id, 0
+            )
+            checkpoint = compacted.checkpoint
+            if loaded is not None:
+                checkpoint = replace(
+                    checkpoint,
+                    through_ordinal=loaded.ordinal(checkpoint.through_message_id),
+                )
+            state = replace(state, usage=compacted.usage, requests=compacted.requests)
+        content = (
+            checkpoint.summary
+            if checkpoint is not None
+            else "There is no conversation to compact."
+        )
+        message = AssistantMessage(uuid4().hex, content)
+        yield from emit(MessageAdded(state.run_id, message))
+        return RunResult(
+            state.run_id,
+            state.messages + (message,),
+            state.requests,
+            content,
+            state.usage,
+            checkpoint,
+            True,
+        )
     if prepare is not None:
         yield from prepare
     final_text: str | None = None
     previous_messages: tuple[Message, ...] = ()
     steering_ids: frozenset[str] = frozenset()
     while True:
-        at_limit = state.requests >= request.max_model_requests
+        at_limit = state.requests + compaction_requests >= request.max_model_requests
         boundary: SteeringBoundary = (
             "end_turn" if final_text is not None else "next_request"
         )
@@ -114,7 +166,12 @@ def _run(
         steering = (yield from take_steering(boundary)) if take_steering else ()
         if final_text is not None and (at_limit or not steering):
             return RunResult(
-                state.run_id, state.messages, state.requests, final_text, state.usage
+                state.run_id,
+                state.messages,
+                state.requests + compaction_requests,
+                final_text,
+                state.usage,
+                checkpoint,
             )
         if at_limit:
             return (yield from fail(RequestLimitReached(request.max_model_requests)))
@@ -122,8 +179,68 @@ def _run(
         history = state.messages + steering
         value = ModelRequest(request.instructions, history, tools.definitions)
         context = None
+        force_replace = False
         history_count = len(request.history)
-        if request.context_window_tokens is not None:
+        if request.compaction is not None:
+            assert request.context_window_tokens is not None
+            budget = request.context_window_tokens - request.output_reserve_tokens
+            value = replace(
+                value, messages=projected(history, checkpoint, state.run_id)
+            )
+            threshold = auto_threshold(request)
+            original_size = estimate_request_tokens(value)
+            if request.compaction.auto and original_size > threshold:
+                tail = tail_after(history, checkpoint)
+                fixed = fixed_request_tokens(value)
+                keep = min(
+                    request.compaction.keep_recent_tokens,
+                    max(0, threshold - fixed - request.output_reserve_tokens),
+                )
+                cut = select_prefix(tail, keep)
+                if cut:
+                    compacted = yield from summarize(
+                        tail[:cut],
+                        checkpoint,
+                        request,
+                        request.max_model_requests
+                        - state.requests
+                        - compaction_requests
+                        - 1,
+                        state.run_id,
+                        state.requests + compaction_requests,
+                    )
+                    checkpoint = compacted.checkpoint
+                    if loaded is not None:
+                        checkpoint = replace(
+                            checkpoint,
+                            through_ordinal=loaded.ordinal(
+                                checkpoint.through_message_id
+                            ),
+                        )
+                    compaction_requests += compacted.requests
+                    force_replace = True
+                    state = replace(state, usage=state.usage.add(compacted.usage))
+                    value = replace(
+                        value, messages=projected(history, checkpoint, state.run_id)
+                    )
+            removed = len(history) - len(tail_after(history, checkpoint))
+            history_count = max(0, history_count - removed) + int(
+                checkpoint is not None
+            )
+            size = estimate_request_tokens(value)
+            if size > budget:
+                if not request.compaction.auto:
+                    return (yield from fail(ContextWindowExceeded(size, budget)))
+                # The newest exchange may contain a single tool result larger than
+                # the entire window. Preserve a bounded projection in that case.
+                value, shortened = limit_tool_results(value, budget)
+                size = estimate_request_tokens(value)
+                if size > budget:
+                    return (yield from fail(ContextWindowExceeded(size, budget)))
+                context = ContextBudget(size, budget, removed, shortened)
+            else:
+                context = ContextBudget(size, budget, removed)
+        elif request.context_window_tokens is not None:
             prepared = fit_context(
                 value,
                 state.run_id,
@@ -135,10 +252,11 @@ def _run(
                 return (yield from fail(prepared))
             value, history_count, context = prepared
         prefix = 0
-        for prior, current in zip(previous_messages, value.messages):
-            if prior != current:
-                break
-            prefix += 1
+        if not force_replace:
+            for prior, current in zip(previous_messages, value.messages):
+                if prior != current:
+                    break
+                prefix += 1
         steering_ids = steering_ids.union(message.message_id for message in steering)
         message_id = uuid4().hex
         limiter = yield from ModelLimiter.read()
@@ -148,13 +266,13 @@ def _run(
         yield from emit(
             ModelStarted(
                 state.run_id,
-                state.requests + 1,
+                state.requests + compaction_requests + 1,
                 value,
                 model.request_format if isinstance(model, DescribedModel) else None,
                 prefix,
                 history_count,
                 steering_ids,
-                prefix < len(previous_messages),
+                force_replace or prefix < len(previous_messages),
                 context,
             )
         )

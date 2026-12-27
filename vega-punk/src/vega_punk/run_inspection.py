@@ -43,6 +43,7 @@ def _inspect_message(
         elif message.message_id in (
             event.run_id + ":context",
             event.run_id + ":window",
+            event.run_id + ":summary",
         ):
             source = "compacted_history"
         elif index >= event.history_count:
@@ -85,7 +86,7 @@ def record_request(trace: w.RunTrace, event: ModelStarted) -> w.RunTrace:
     request = event.request
     if request is None or event.request_index != len(trace.requests) + 1:
         raise RuntimeError("Model inspection received an invalid request boundary")
-    if request.instructions != "".join(
+    if not event.compaction and request.instructions != "".join(
         section.text for section in trace.prompt.sections
     ):
         raise RuntimeError("Prepared instructions differ from the recorded prompt")
@@ -108,6 +109,7 @@ def record_request(trace: w.RunTrace, event: ModelStarted) -> w.RunTrace:
         messages=messages,
         tools=None if tools == _last_tools(trace.requests) else tools,
         keep_messages=offset if event.replace_messages else None,
+        instructions=request.instructions if event.compaction else None,
         context=w.ContextView(
             estimated_input_tokens=event.context.estimated_input_tokens,
             input_budget_tokens=event.context.input_budget_tokens,
@@ -141,6 +143,7 @@ def inspect_run(params: w.InspectRun, trace: w.RunTrace | None) -> w.RunInspecti
             messages=tuple(messages),
             tools=_last_tools(requests),
             context=requests[-1].context,
+            instructions=requests[-1].instructions,
         )
     return w.RunInspection(
         run_id=trace.run_id, prompt=trace.prompt, request_count=count, request=selected

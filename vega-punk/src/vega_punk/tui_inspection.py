@@ -46,8 +46,12 @@ def render_inspection(inspection: w.RunInspection) -> Text:
         body.append(" · " + _LABELS[request.format], style="dim")
     body.append("\n\nSystem instructions\n", style="bold")
     combined = "".join(section.text for section in prompt.sections)
+    if request is not None and request.instructions is not None:
+        combined = request.instructions
     body.append((combined or "No system instructions were set.").translate(_CONTROLS))
-    if prompt.sections:
+    if request is not None and request.instructions is not None:
+        body.append("\nSources · Semantic compaction\n", style="dim")
+    elif prompt.sections:
         sources = ", ".join(_LABELS[section.source] for section in prompt.sections)
         body.append(f"\nSources · {sources}\n", style="dim")
     if request is None:

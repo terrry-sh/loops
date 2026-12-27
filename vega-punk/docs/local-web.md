@@ -118,8 +118,16 @@ session. The snapshot includes `follow_ups` and `follow_ups_paused`.
 
 `vega.session_fork` adds `session/fork`. Pass `server_instance_id`,
 `mutation_id`, `session_id`, and `through` to create a new session through a
-finished run. `vega.session_export` advertises the authenticated download
+finished run. Omit `through` to copy all finished history. Add `message_id`
+to fork through a message within the selected run, or `before_message: true`
+to exclude that message and subsequent work. Run boundaries that include tool
+calls must preserve complete results. Session listings include `forked_from`
+for navigating related sessions. `vega.session_export` advertises the authenticated download
 endpoint. Both features include archived runs.
+
+Send `/compact` as the text of an idle live provider's `run/start` to generate
+and checkpoint a semantic conversation summary. The normal run lifecycle
+reports progress, usage, completion, cancellation and errors.
 
 `vega.question` adds `run/answer_question`. A pending question appears in the
 session snapshot with `question_id`, `run_id`, `tool_call_id`, `question`, and

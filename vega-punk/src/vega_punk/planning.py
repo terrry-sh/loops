@@ -9,11 +9,18 @@ from eppect import Effect, fail, provide_service, succeed
 from vega_punk import wire as w
 from vega_punk.agent import TakeSteering, run_agent
 from vega_punk.checkpoints import Checkpoints
-from vega_punk.domain import RunError, RunRequest, RunResult, ToolDefinition, ToolError
+from vega_punk.domain import (
+    RunError,
+    RunRequest,
+    RunResult,
+    ToolDefinition,
+    ToolError,
+)
 from vega_punk.effects import Gen, fn
 from vega_punk.explore import Explore
+from vega_punk.semantic_compaction import LoadedHistory
 from vega_punk.services import AgentRequirements, ModelKey, ToolsKey
-from vega_punk.tools import ToolRegistry
+from vega_punk.tools import Tool, ToolRegistry
 
 
 class _Plan(w.Record, frozen=True, kw_only=True):
@@ -55,9 +62,11 @@ def workspace_agent(
     allow_explore: bool,
     checkpoints: Checkpoints | None = None,
     session_id: str = "",
+    session_tools: tuple[Tool, ...] = (),
     run_id: str,
     take_steering: TakeSteering,
     prepare: Effect[None] | None,
+    load_history: Effect[LoadedHistory] | None = None,
 ) -> Gen[RunResult, RunError, AgentRequirements]:
     registry = yield from ToolsKey.read()
     if not isinstance(registry, ToolRegistry):
@@ -76,6 +85,8 @@ def workspace_agent(
                 checkpoints.bind(tool, session_id, run_id) for tool in registry.tools
             ),
         )
+    if session_tools and not plan:
+        registry = replace(registry, extra_tools=registry.extra_tools + session_tools)
     child_usage = None
     if allow_explore:
         reads = ToolRegistry(
@@ -95,6 +106,7 @@ def workspace_agent(
         take_steering=take_steering,
         prepare=prepare,
         additional_usage=child_usage,
+        load_history=load_history,
     )
     scoped: Effect[RunResult, RunError, AgentRequirements] = provide_service(
         ToolsKey, registry

@@ -38,6 +38,7 @@ class ModelStarted:
     steering_ids: frozenset[str] = frozenset()
     replace_messages: bool = False
     context: ContextBudget | None = None
+    compaction: bool = False
 
 
 @dataclass(frozen=True, slots=True)

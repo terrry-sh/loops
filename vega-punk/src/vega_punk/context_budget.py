@@ -32,8 +32,25 @@ def estimate_tokens(text: str) -> int:
     )
 
 
-def _message_tokens(message: Message) -> int:
+def estimate_message_tokens(message: Message) -> int:
     return 12 + estimate_tokens(msgspec.json.encode(message).decode())
+
+
+def fixed_request_tokens(request: ModelRequest) -> int:
+    return (
+        64
+        + estimate_tokens(request.instructions)
+        + sum(
+            16 + estimate_tokens(tool.name + tool.description + tool.input_schema_json)
+            for tool in request.tools
+        )
+    )
+
+
+def estimate_request_tokens(request: ModelRequest) -> int:
+    return fixed_request_tokens(request) + sum(
+        estimate_message_tokens(message) for message in request.messages
+    )
 
 
 def _groups(messages: tuple[Message, ...]) -> list[tuple[int, tuple[Message, ...]]]:
@@ -47,12 +64,12 @@ def _groups(messages: tuple[Message, ...]) -> list[tuple[int, tuple[Message, ...
     return groups
 
 
-def _clip_tool(message: ToolResult, budget: int) -> ToolResult:
+def clip_tool_result(message: ToolResult, budget: int) -> ToolResult:
     low, high = 0, len(message.content)
     while low < high:
         middle = (low + high + 1) // 2
         preview = replace(message, content=message.content[:middle] + _SHORTENED)
-        if _message_tokens(preview) <= budget:
+        if estimate_message_tokens(preview) <= budget:
             low = middle
         else:
             high = middle - 1
@@ -79,13 +96,13 @@ def _compact_summary(
         ),
     )
     summary = UserMessage(run_id + ":window", _SUMMARY)
-    if not excerpts or _message_tokens(summary) > budget:
+    if not excerpts or estimate_message_tokens(summary) > budget:
         return None
     low, high = 0, len(excerpts)
     while low < high:
         middle = (low + high + 1) // 2
         preview = replace(summary, content=_SUMMARY + excerpts[:middle])
-        if _message_tokens(preview) <= budget:
+        if estimate_message_tokens(preview) <= budget:
             low = middle
         else:
             high = middle - 1
@@ -100,15 +117,8 @@ def fit_context(
     output_reserve: int,
 ) -> tuple[ModelRequest, int, ContextBudget] | ContextWindowExceeded:
     budget = window - output_reserve
-    fixed = (
-        64
-        + estimate_tokens(request.instructions)
-        + sum(
-            16 + estimate_tokens(tool.name + tool.description + tool.input_schema_json)
-            for tool in request.tools
-        )
-    )
-    costs = tuple(_message_tokens(message) for message in request.messages)
+    fixed = fixed_request_tokens(request)
+    costs = tuple(estimate_message_tokens(message) for message in request.messages)
     size = fixed + sum(costs)
     if size <= budget:
         return request, history_count, ContextBudget(size, budget)
@@ -125,7 +135,7 @@ def fit_context(
     remaining = budget - fixed
     for index in sorted(required):
         chosen[index] = groups[index][1]
-        remaining -= sum(_message_tokens(message) for message in chosen[index])
+        remaining -= sum(estimate_message_tokens(message) for message in chosen[index])
     if remaining < 0:
         results = [
             message
@@ -133,7 +143,9 @@ def fit_context(
             for message in chosen[index]
             if isinstance(message, ToolResult)
         ]
-        reclaimable = sum(_message_tokens(message) for message in results) + remaining
+        reclaimable = (
+            sum(estimate_message_tokens(message) for message in results) + remaining
+        )
         if results and reclaimable > 0:
             per_result = reclaimable // len(results)
             for index in sorted(required):
@@ -141,10 +153,12 @@ def fit_context(
                 for message in chosen[index]:
                     if (
                         isinstance(message, ToolResult)
-                        and _message_tokens(message) > per_result
+                        and estimate_message_tokens(message) > per_result
                     ):
-                        clipped = _clip_tool(message, per_result)
-                        remaining += _message_tokens(message) - _message_tokens(clipped)
+                        clipped = clip_tool_result(message, per_result)
+                        remaining += estimate_message_tokens(
+                            message
+                        ) - estimate_message_tokens(clipped)
                         shortened += 1
                         message = clipped
                     updated.append(message)
@@ -185,7 +199,7 @@ def fit_context(
         replace(request, messages=messages),
         retained_history,
         ContextBudget(
-            fixed + sum(_message_tokens(message) for message in messages),
+            fixed + sum(estimate_message_tokens(message) for message in messages),
             budget,
             len(request.messages) - len(messages) + int(summary is not None),
             shortened,

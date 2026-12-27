@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
 
-from vega_punk.domain import EXTRA_TOOL_NAMES, ExtraToolName
+from vega_punk.domain import EXTRA_TOOL_NAMES, CompactionSettings, ExtraToolName
 from vega_punk.worktrees import Worktrees
 
 
@@ -18,12 +18,7 @@ def main() -> None:
         "--version", action="version", version=f"%(prog)s {version('vega-punk')}"
     )
     shared = ArgumentParser(add_help=False)
-    shared.add_argument("--root", type=Path, default=Path.cwd())
-    shared.add_argument(
-        "--worktree",
-        metavar="NAME",
-        help="Create or reopen a named Git worktree on vega/NAME",
-    )
+    shared.add_argument("--root", type=Path)
     shared.add_argument(
         "--provider", choices=("demo", "anthropic", "copilot"), default="demo"
     )
@@ -36,6 +31,22 @@ def main() -> None:
         type=int,
         default=32768,
         help="Estimated model context limit including output (default: 32768 tokens)",
+    )
+    shared.add_argument(
+        "--compaction-reserve",
+        type=int,
+        help="Tokens to leave free before automatic compaction",
+    )
+    shared.add_argument(
+        "--compaction-keep-recent",
+        type=int,
+        default=15000,
+        help="Recent conversation tokens to retain (default: 15000)",
+    )
+    shared.add_argument(
+        "--no-auto-compaction",
+        action="store_true",
+        help="Disable automatic semantic compaction; /compact remains available",
     )
     shared.add_argument(
         "--requests-per-minute",
@@ -138,6 +149,15 @@ def main() -> None:
     tui_command.add_argument(
         "--session-id", help="Select this saved session at startup"
     )
+    for frontend in (serve_command, tui_command):
+        frontend.add_argument(
+            "--worktree",
+            metavar="NAME",
+            help="Create or reopen a named Git worktree on vega/NAME",
+        )
+    commands.add_parser(
+        "acp", parents=[shared], help="Run an Agent Client Protocol server over stdio"
+    )
 
     commands.add_parser(
         "rex-config",
@@ -183,7 +203,8 @@ def main() -> None:
     from vega_punk.tool_config import CORE_TOOLS, EDIT_TOOLS, config_path, load_config
     from vega_punk.workspace import WorkspacePolicy
 
-    root: Path = arguments.root
+    requested_root: Path | None = arguments.root
+    root = requested_root or Path.cwd()
     if command == "worktree":
         name: str | None = arguments.name
         action: str = arguments.action
@@ -218,6 +239,9 @@ def main() -> None:
     allow_webfetch: bool = arguments.allow_webfetch
     extra_tools: list[ExtraToolName] = arguments.extra_tool
     context_window: int = arguments.context_window
+    no_auto_compaction: bool = arguments.no_auto_compaction
+    compaction_reserve: int | None = arguments.compaction_reserve
+    compaction_keep_recent: int = arguments.compaction_keep_recent
     requests_per_minute: int | None = arguments.requests_per_minute
     try:
         enabled = frozenset(load_config(config_path()).enabled)
@@ -232,6 +256,11 @@ def main() -> None:
                 name for name in EXTRA_TOOL_NAMES if name in enabled
             ),
             context_window_tokens=context_window,
+            compaction=CompactionSettings(
+                auto=not no_auto_compaction,
+                reserve_tokens=compaction_reserve,
+                keep_recent_tokens=compaction_keep_recent,
+            ),
             requests_per_minute=requests_per_minute,
         )
     except (ValueError, OSError) as error:
@@ -271,6 +300,20 @@ def main() -> None:
         parser.error("--model requires --provider anthropic or copilot")
 
     try:
+        if command == "acp":
+            from vega_punk.acp_server import serve_acp
+
+            asyncio.run(
+                serve_acp(
+                    root=requested_root,
+                    model_config=config,
+                    policy=policy,
+                    state_file=state_file,
+                    ephemeral=ephemeral,
+                )
+            )
+            return
+
         if command == "tui":
             from vega_punk.rex import Rex
             from vega_punk.tui import run_terminal

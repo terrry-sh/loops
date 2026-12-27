@@ -151,6 +151,12 @@ test("keyboard navigation, planning, archived history, fork and export", async (
   await expect(page.locator(".panel")).toHaveCount(0);
   await expect(page.locator(".turn")).toHaveCount(1);
   await expect(page.locator(".user").first()).toHaveText("Plan step 1");
+  await page.locator(".turn").getByText("Fork after", { exact: true }).first().click();
+  await expect(page.locator(".user").first()).toHaveText("Plan step 1");
+  await expect(page.locator(".prose")).toHaveCount(0);
+  await page.getByLabel("Session menu").click();
+  await page.getByText("Parent session", { exact: true }).click();
+  await expect(page.locator(".prose")).not.toHaveCount(0);
 });
 
 test("review presents server previews and honours conflicts", async ({ page }) => {
