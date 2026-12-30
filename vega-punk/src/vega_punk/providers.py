@@ -12,24 +12,15 @@ from aiohttp import ClientSession
 
 from vega_punk import wire as w
 from vega_punk.anthropic import AnthropicConfig, AnthropicModel
+from vega_punk.auth import BASES, connected, credential_key, load
 from vega_punk.copilot import CopilotConfig, open_copilot_model
 from vega_punk.domain import EFFORTS, PROVIDERS, Effort, LiveProvider, ModelRequest
 from vega_punk.services import Model
 
-BASES = {
-    "openai": "https://api.openai.com/v1",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
-    "openrouter": "https://openrouter.ai/api/v1",
-    "ollama": "http://127.0.0.1:11434/v1",
-}
 KEYS = {
     "openai": "OPENAI_API_KEY",
-    "gemini": "GEMINI_API_KEY",
-    "openrouter": "OPENROUTER_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
     "copilot": "COPILOT_GITHUB_TOKEN",
-    "custom": "VEGA_PUNK_API_KEY",
-    "ollama": "OLLAMA_API_KEY",
+    "google": "GEMINI_API_KEY",
 }
 
 
@@ -42,29 +33,32 @@ class EndpointConfig:
     max_tokens: int = 4096
     timeout_seconds: float = 120
     reasoning: Effort = "default"
-    region: str | None = None
+    plan_client: str = ""
 
     def __post_init__(self) -> None:
-        if self.provider not in (*BASES, "custom", "bedrock"):
+        if self.provider not in BASES:
             raise ValueError("Invalid endpoint provider")
+        if self.plan_client and (
+            self.provider != "openai" or self.base_url.rstrip("/") != BASES["openai"]
+        ):
+            raise ValueError("ChatGPT requires the OpenAI API endpoint")
         if self.reasoning not in EFFORTS:
             raise ValueError("Unknown reasoning effort")
-        if self.provider != "bedrock":
-            url = urlsplit(self.base_url)
-            if (
-                url.scheme not in ("https", "http")
-                or not url.hostname
-                or url.username is not None
-                or url.password is not None
-                or url.query
-                or url.fragment
-                or any(c.isspace() for c in self.base_url)
-            ):
-                raise ValueError(
-                    "Supply an HTTP(S) API base URL without credentials, query or fragment"
-                )
-            if url.port == 0:
-                raise ValueError("Invalid endpoint port")
+        url = urlsplit(self.base_url)
+        if (
+            url.scheme not in ("https", "http")
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.query
+            or url.fragment
+            or any(c.isspace() for c in self.base_url)
+        ):
+            raise ValueError(
+                "Supply an HTTP(S) API base URL without credentials, query or fragment"
+            )
+        if url.port == 0:
+            raise ValueError("Invalid endpoint port")
         if any(not 33 <= ord(char) <= 126 for char in self.token):
             raise ValueError("Invalid API key")
         if (
@@ -83,6 +77,8 @@ class EndpointConfig:
     @property
     def endpoint(self) -> str:
         base = self.base_url.rstrip("/")
+        if self.plan_client:
+            return base + "/responses"
         return (
             base
             if base.endswith(("/chat/completions", "/responses"))
@@ -91,9 +87,10 @@ class EndpointConfig:
 
     @property
     def endpoint_id(self) -> str:
+        # Changing account type at the same API root keeps the workspace identity.
         address = (
-            (self.region or "sdk-default")
-            if self.provider == "bedrock"
+            replace(self, plan_client="").endpoint
+            if self.plan_client
             else self.endpoint
         )
         return sha256(address.encode()).hexdigest()
@@ -118,8 +115,6 @@ def validate_selection(choice: w.Selection) -> None:
         or any(c.isspace() for c in choice.model)
     ):
         raise ValueError("Enter a model ID without spaces")
-    if choice.provider == "anthropic" and choice.reasoning == "minimal":
-        raise ValueError("Use low, medium, high or a model-supported Anthropic effort")
 
 
 def selection_command(parts: list[str], current: w.Selection) -> w.Selection:
@@ -149,59 +144,36 @@ def configure(
     reasoning: Effort = "default",
     *,
     base_url: str | None = None,
+    github_host: str | None = None,
     max_tokens: int = 4096,
     timeout: float = 120,
 ) -> ModelConfig:
     if provider not in PROVIDERS:
         raise ValueError("Unknown provider. Choose " + ", ".join(PROVIDERS))
     name = next(p for p in PROVIDERS if p == provider)
-    if model or name != "ollama":
+    if model:
         validate_selection(w.Selection(provider=name, model=model, reasoning=reasoning))
-    if base_url and name not in ("custom", "ollama", "openai"):
-        raise ValueError("--base-url applies to custom, ollama or openai")
-    if name == "bedrock":
-        region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or ""
-        return EndpointConfig(
-            name,
-            model,
-            "",
-            region=region or None,
-            max_tokens=max_tokens,
-            timeout_seconds=timeout,
-            reasoning=reasoning,
-        )
+    if base_url and name != "openai":
+        raise ValueError("--base-url applies to OpenAI only")
     key = os.environ.get(KEYS[name], "")
-    if name == "gemini":
+    if name == "google":
         key = key or os.getenv("GOOGLE_API_KEY", "")
-    if not key and name not in ("ollama", "custom"):
-        raise ValueError(f"Set {KEYS[name]} to use {name}")
-    if name == "anthropic":
-        return AnthropicConfig(model, key, max_tokens, timeout, reasoning)
     if name == "copilot":
         return CopilotConfig(
             model,
             key,
             max_tokens,
             timeout,
-            os.getenv("COPILOT_GITHUB_HOST", "github.com"),
+            github_host
+            if github_host is not None
+            else os.getenv("COPILOT_GITHUB_HOST", "github.com"),
             reasoning,
         )
-    variable = {
-        "custom": "VEGA_PUNK_BASE_URL",
-        "openai": "OPENAI_BASE_URL",
-        "ollama": "OLLAMA_BASE_URL",
-    }.get(name)
     base = (
         base_url
-        or (os.environ.get(variable) if variable else None)
-        or BASES.get(name, "")
+        or (os.getenv("OPENAI_BASE_URL") if name == "openai" else None)
+        or BASES[name]
     )
-    if not base:
-        raise ValueError(
-            "Supply --base-url or VEGA_PUNK_BASE_URL for the custom provider"
-        )
-    if name == "ollama" and not urlsplit(base).path.strip("/"):
-        base = base.rstrip("/") + "/v1"
     return EndpointConfig(name, model, base, key, max_tokens, timeout, reasoning)
 
 
@@ -238,12 +210,59 @@ class ModelPool:
         self.context_window = context_window
         self.models: dict[w.Selection, Binding] = {}
         self.lock = asyncio.Lock()
+        self.saved_keys: dict[str, bytes] = {}
+        self.github_host = (
+            config.github_host
+            if isinstance(config, CopilotConfig)
+            else os.getenv("COPILOT_GITHUB_HOST", "github.com").lower()
+        )
+
+    def credential_key(self, provider: str) -> str:
+        return credential_key(provider, self.github_host)
+
+    def connection(self, provider: str) -> EndpointConfig | CopilotConfig:
+        config = (
+            self.config
+            if provider == self.default.provider
+            else configure(provider, "", github_host=self.github_host)
+        )
+        if isinstance(config, AnthropicConfig):
+            raise ValueError("Unsupported provider")
+        return config
+
+    def source(self, provider: str) -> str:
+        config = self.connection(provider)
+        if config.token:
+            return "environment"
+        if isinstance(config, EndpointConfig):
+            if config.base_url.rstrip("/") != BASES[provider]:
+                return "custom host"
+        credential = load().credentials.get(self.credential_key(provider))
+        if not credential:
+            return "sign in"
+        return "ChatGPT" if credential.client_id else "saved"
+
+    def invalidate(self, provider: str) -> None:
+        self.saved_keys.pop(provider, None)
+        for choice in list(self.models):
+            if choice.provider == provider:
+                del self.models[choice]
 
     async def resolve(self, selection: w.Selection) -> Binding:
         async with self.lock:
-            if selection in self.models:
-                return self.models[selection]
             try:
+                # Recheck local sign-out and account switches from other frontends.
+                provider = selection.provider
+                if provider in self.saved_keys:
+                    active = load().credentials.get(self.credential_key(provider))
+                    if (
+                        not active
+                        or sha256(active.token.encode()).digest()
+                        != self.saved_keys[provider]
+                    ):
+                        self.invalidate(provider)
+                if selection in self.models:
+                    return self.models[selection]
                 validate_selection(selection)
                 if selection.provider == self.default.provider:
                     config = replace(
@@ -256,9 +275,29 @@ class ModelPool:
                         selection.provider,
                         selection.model,
                         selection.reasoning,
+                        github_host=self.github_host,
                         max_tokens=self.config.max_tokens,
                         timeout=self.config.timeout_seconds,
                     )
+                if not isinstance(config, AnthropicConfig) and not config.token:
+                    if self.source(selection.provider) == "custom host":
+                        raise ValueError(
+                            f"Set {KEYS[selection.provider]} for your custom host"
+                        )
+                    credential = await connected(
+                        self.session, selection.provider, github_host=self.github_host
+                    )
+                    self.saved_keys[provider] = sha256(
+                        credential.token.encode()
+                    ).digest()
+                    if isinstance(config, CopilotConfig):
+                        config = replace(config, token=credential.token)
+                    else:
+                        config = replace(
+                            config,
+                            token=credential.token,
+                            plan_client=credential.client_id,
+                        )
                 model: Model
                 window = self.context_window
                 if isinstance(config, CopilotConfig):
@@ -281,15 +320,15 @@ class ModelPool:
                 )
                 self.models[selection] = binding
                 return binding
+            except OSError as error:
+                raise w.ProtocolError(
+                    "unavailable", "Could not access saved credentials"
+                ) from error
             except ValueError as error:
                 raise w.ProtocolError("invalid_params", str(error), -32602) from error
 
 
 def endpoint_model(session: ClientSession, config: EndpointConfig) -> Model:
-    if config.provider == "bedrock":
-        from vega_punk.bedrock import BedrockModel
-
-        return BedrockModel(config)
     from vega_punk.copilot_openai import CopilotOpenAIModel
 
     return CopilotOpenAIModel(

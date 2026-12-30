@@ -13,6 +13,7 @@
   let model = $derived(s.model!);
   let current = $derived(view.selection ?? model);
   let modelDialog: HTMLDialogElement;
+  const providerNames: Record<string, string> = { openai: "OpenAI", copilot: "GitHub Copilot", google: "Google Gemini" };
   let provider = $state("");
   let modelId = $state("");
   let effort = $state("default");
@@ -247,7 +248,7 @@
     <h2 id="model-title">Session model</h2>
     <label>Provider
       <select bind:value={provider} onchange={() => { modelId = ""; effort = "default"; }}>
-        {#each model.providers as name}<option value={name}>{name}</option>{/each}
+        {#each model.providers as name}<option value={name}>{providerNames[name] ?? name}</option>{/each}
       </select>
     </label>
     <label>Model ID<input required maxlength="512" bind:value={modelId} placeholder="Enter a model ID" /></label>

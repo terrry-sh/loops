@@ -24,7 +24,7 @@ persistence.
 On macOS and Linux, the CLI starts with Bash as its only agent tool.
 Run `uv run --locked --package vega-punk vega-punk config` to
 [choose tools in your browser](vega-punk/README.md#configure-tools).
-Press **Alt+M** in the terminal to [choose a provider, model and reasoning effort](vega-punk/README.md#choose-a-model).
+Press **Alt+L** to connect OpenAI, GitHub Copilot or Google Gemini in the terminal. Press **Alt+M** to [choose a provider, model and reasoning effort](vega-punk/README.md#choose-a-model).
 
 For the web frontend, also install `just`, Node.js 24, and pnpm 11, then run the
 following commands from the repository root.

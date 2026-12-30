@@ -12,33 +12,47 @@ root to see CLI options.
 
 ## Choose a model
 
-Start `vega-punk tui` and press **Alt+M** or enter `/model`. In the browser,
-select **Choose model** in the composer. Pick a provider, enter its model ID
-and choose a reasoning effort. A plain launch starts with Ollama selected and
-waits for a model ID. You can select a cloud provider without installing Ollama.
+Start `vega-punk tui` and press **Alt+L** or send `/login` with **Ctrl+S**.
+You can also use `/connect` or go straight to a provider with `/login google`.
+On a masked key or token screen, **Ctrl+O** opens the provider’s credential page.
+Paste the credential in that field and press **Enter**. Keep secrets out of the chat prompt.
+**Esc** cancels a pending sign-in.
 
-| Provider | Server configuration |
-| --- | --- |
-| `openai` | `OPENAI_API_KEY` for [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). Optional `OPENAI_BASE_URL`. |
-| `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` for [Google’s direct OpenAI-compatible API](https://ai.google.dev/gemini-api/docs/openai). |
-| `bedrock` | AWS SDK credentials, including profiles, and a region via SDK configuration, `AWS_REGION` or `AWS_DEFAULT_REGION`. Use a model or inference profile ID with [ConverseStream](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html) access. |
-| `openrouter` | `OPENROUTER_API_KEY` and a provider/model ID. See [OpenRouter reasoning](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens). |
-| `ollama` | An installed model on the [Ollama server](https://docs.ollama.com/api/openai-compatibility). Defaults to `http://127.0.0.1:11434/v1`. Optional `OLLAMA_BASE_URL` and `OLLAMA_API_KEY`. |
-| `custom` | `VEGA_PUNK_BASE_URL` or `--base-url` and optional `VEGA_PUNK_API_KEY` for bearer authentication. |
-| `anthropic` | `ANTHROPIC_API_KEY` for the direct Messages API. |
-| `copilot` | `COPILOT_GITHUB_TOKEN` and optional `COPILOT_GITHUB_HOST`. |
+| Provider | Sign in from the terminal | Environment override |
+| --- | --- | --- |
+| `openai` | [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) on an eligible plan using a local browser, or paste an [API key](https://platform.openai.com/api-keys). | `OPENAI_API_KEY` |
+| `copilot` | Paste a [fine-grained personal token](https://github.com/settings/personal-access-tokens/new) with the **Copilot Requests** account permission. GitHub device sign-in is available with a configured OAuth app. | `COPILOT_GITHUB_TOKEN` |
+| `google` | Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey) and paste it into the terminal. | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 
-Set credentials in the environment of the backend process. The picker uses
-the endpoints configured by that process. For custom servers, supply an
-OpenAI-compatible API root including its version path, or a complete
-`/chat/completions` or `/responses` URL. The server must support streaming
-and any tools or image inputs enabled for the request. Use HTTPS for remote
-endpoints. Keep keys out of URLs.
+For [GitHub device sign-in](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow),
+enable device flow on your GitHub OAuth app and set `VEGA_PUNK_GITHUB_CLIENT_ID`
+to its public client ID before launching. Enter the displayed code on GitHub.
+Your account and the app need access to Copilot inference.
+
+The terminal checks access by requesting available models, saves the credential
+and opens a searchable model list. Select a model, choose reasoning effort with
+↑/↓ and press **Enter**. To switch later, use **Alt+M** or `/model`. With
+environment credentials, enter a model ID directly. In the web app use
+**Choose model**. The default provider is OpenAI. A plain launch waits for a
+model choice and keeps your unsent draft.
+
+The TUI, web server and ACP share `$XDG_CONFIG_HOME/vega-punk/auth.json`
+(default `~/.config/vega-punk/auth.json`). This file contains plaintext credentials
+with owner-only permissions, even in `--ephemeral` mode. Environment keys take
+precedence. Use `/logout [provider]` to remove a saved credential and attempt
+ChatGPT session revocation. Revoke API keys or GitHub tokens at the provider.
+ChatGPT sign-in retains the host and client registration for later sign-in.
+Other running backends check for credential changes before starting another run.
+
+Saved OpenAI credentials work only with the default host. For an OpenAI-compatible
+endpoint set `OPENAI_BASE_URL` or `--base-url` and supply its key via
+`OPENAI_API_KEY`. Use HTTPS for remote endpoints. For a dedicated GitHub
+Enterprise Cloud tenant, see [GitHub Copilot](#github-copilot).
 
 ```sh
 vega-punk tui --provider openai --model YOUR_MODEL_ID --reasoning-effort high
-vega-punk tui --provider ollama --model YOUR_LOCAL_MODEL
-vega-punk tui --provider custom --base-url http://127.0.0.1:8080/v1 --model local
+vega-punk tui --provider google --model YOUR_GEMINI_MODEL_ID
+vega-punk tui --provider copilot --model YOUR_COPILOT_MODEL_ID
 ```
 
 The same flags work with `serve` and `acp`. Set launch defaults with
@@ -47,14 +61,12 @@ In the terminal or ACP, use `/model PROVIDER MODEL [EFFORT]`, `/model MODEL`
 or `/reasoning high`. Use `/reasoning default` to omit the effort override.
 Other choices are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 `max`. Support varies by model. Unsupported levels may be rejected or
-ignored by the endpoint. Anthropic uses output effort with extended thinking
-disabled. Bedrock forwards model-specific request fields.
+ignored by the endpoint.
 
 Switch when the session is idle and its queue is empty. The choice persists
 for that session and its forks. New sessions use the launch defaults.
 **The next request sends conversation context, images and tool results to
-the selected provider.** Native Anthropic compaction requires staying with
-Anthropic. Reopen saved sessions under their original launch provider and
+the selected provider.** Reopen saved sessions under their original launch provider and
 endpoint. Use request inspection to check the model and effort for a run.
 
 ## Configure tools
@@ -149,7 +161,8 @@ sending.
 | --- | --- |
 | **Ctrl+S** / **Enter** | Send the draft / insert a newline |
 | **Tab** | Switch between Build and Plan when no completion is showing |
-| **Alt+M** | Choose a provider, enter a model ID and use ↑/↓ to set reasoning effort |
+| **Alt+L** | Connect a provider and check available models |
+| **Alt+M** | Choose a provider, model and reasoning effort |
 | **Alt+K** | Browse commands, prompts and skills |
 | **Ctrl+N** / **Ctrl+T** | Start a session / search sessions by title |
 | **Ctrl+R** | Browse recent runs, inspect requests, fork, export or review changes |
@@ -374,8 +387,7 @@ new session or export a JSONL copy through that point. In the terminal, use
 **Ctrl+R** for recent work or **Ctrl+K** → **History** for archived work.
 
 Model requests compact their input when estimated token usage reaches the
-configured budget. Vega-punk looks up the model window using the Anthropic
-Models API or the Copilot catalog, with a 32,768-token fallback. Set
+configured budget. Vega-punk looks up the model window in the Copilot catalog, with a 32,768-token fallback. Set
 `--context-window` to override discovery.
 Live providers use incremental LLM-generated summaries. Vega-punk preserves
 recent exchanges and updates the previous summary as the conversation grows.
@@ -384,9 +396,7 @@ current history on demand. The same command is available through ACP.
 Include a focus when exact details matter, for example
 `/compact Preserve the auth decisions, failing tests and file paths`.
 The default `--compaction-mode summary` asks for a structured handoff and
-tracks successful file reads and edits separately. On a compatible direct
-Anthropic model, `--compaction-mode native` requests a signed checkpoint via
-[on-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand).
+tracks successful file reads and edits separately.
 
 Add `--background-compaction` to prepare a summary between turns at 80% of the
 automatic threshold. This can incur additional model charges. A new turn can
@@ -397,7 +407,7 @@ output can trigger one compact-and-retry attempt within the request budget.
 Choose the automatic compaction threshold and recent-history budget at launch:
 
 ```sh
-vega-punk tui --provider anthropic --model YOUR_MODEL_ID \
+vega-punk tui --provider openai --model YOUR_MODEL_ID \
   --context-window 200000 --compaction-reserve 30000 \
   --compaction-keep-recent 20000
 ```
@@ -474,47 +484,35 @@ other worktree frontends, have separate limits.
 
 ### GitHub Copilot
 
-Set `COPILOT_GITHUB_TOKEN` to a GitHub token with access to Copilot inference.
-If your GitHub CLI account on `github.com` has that access, you can pass its
-token for a single invocation.
+**Copilot Enterprise on GitHub.com** uses the regular `/login copilot` flow.
+Vega-punk asks GitHub for the account’s Copilot API endpoint and uses it
+for the model catalog and inference. This supports the [Enterprise and
+Business routing domains](https://docs.github.com/en/enterprise-cloud%40latest/copilot/reference/copilot-allowlist-reference).
+The model picker skips entries disabled by policy.
+
+**GitHub Enterprise Cloud with data residency** uses a dedicated
+[`*.ghe.com` hostname](https://docs.github.com/en/enterprise-cloud%40latest/copilot/how-tos/copilot-in-your-ide/set-up-copilot/authenticate-to-ghecom).
+Replace `octocorp.ghe.com` with your tenant’s hostname and launch the TUI.
 
 ```sh
-COPILOT_GITHUB_TOKEN="$(gh auth token --hostname github.com)" uv run --locked --package vega-punk \
-  vega-punk tui --provider copilot --model YOUR_COPILOT_MODEL_ID
+export COPILOT_GITHUB_HOST=octocorp.ghe.com
+vega-punk tui
 ```
 
-For an account on `github.com`, Vega-punk discovers the Copilot API endpoint
-from GitHub, including the endpoint for a Business or Enterprise plan. If you
-sign in to a dedicated GHE.com tenant, set `COPILOT_GITHUB_HOST` to its hostname
-and use a token for that tenant. For example, with GitHub CLI authenticated to
-`octocorp.ghe.com` use the following command.
+Run `/login copilot` and check the hostname shown in the dialog. Use a
+fine-grained token from that tenant with **Copilot Requests** permission,
+or set `VEGA_PUNK_GITHUB_CLIENT_ID` before launch for a device-flow OAuth app
+registered on that tenant. Your organization must allow the authentication
+method and grant your account access to Copilot.
 
-```sh
-COPILOT_GITHUB_HOST=octocorp.ghe.com \
-  COPILOT_GITHUB_TOKEN="$(gh auth token --hostname octocorp.ghe.com)" \
-  uv run --locked --package vega-punk vega-punk tui --provider copilot --model YOUR_COPILOT_MODEL_ID
-```
+Keep the same `COPILOT_GITHUB_HOST` when restarting or running `serve` or
+`acp`. You can also supply the matching token with `COPILOT_GITHUB_TOKEN`.
+Each host has its own saved credential. Signing out with `/logout copilot`
+only removes the current host’s credential. For a dedicated tenant, the
+client only accepts the Copilot API endpoint on `copilot-api.<tenant>.ghe.com`.
+Self-hosted GitHub Enterprise Server domains are unsupported.
 
-Use the same environment variables and flags with `serve` for the web frontend.
-Vega-punk uses the discovered endpoint for the model catalog and inference. It
-sends prompts, conversation history, and tool results to that endpoint and runs
-tools locally.
-
-### Anthropic
-
-Export `ANTHROPIC_API_KEY` and pass `--provider anthropic --model YOUR_MODEL_ID`.
-For example, launch the web frontend from the repository root with this command.
-
-```sh
-just serve --provider anthropic --model YOUR_MODEL_ID --root /path/to/workspace
-```
-
-`just serve` uses the workspace's built web assets. Without `just`, use the
-`uv run` command in the workspace setup and append those flags. Live requests
-send prompts, conversation history, and tool results to Anthropic.
-
-The CLI, distribution, and interface use the Vega-punk name. Protocol version 1 supports model switching through the `vega.model` extension. `VEGA_PUNK_MODEL` is the model environment variable. Existing
-`VEGA_MODEL` settings still work.
+### Further reading
 
 - [Local web controller](docs/local-web.md)
 - [iPhone and Garmin companion setup (Tailscale)](docs/companion-setup.md)

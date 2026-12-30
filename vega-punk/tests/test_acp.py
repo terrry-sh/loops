@@ -74,14 +74,14 @@ class AcpTest(IsolatedAsyncioTestCase):
             "acp",
             "--ephemeral",
             "--no-commands",
-            env={"XDG_CONFIG_HOME": str(self.root)},
+            env={"XDG_CONFIG_HOME": str(self.root), "OPENAI_API_KEY": "fixture"},
         ) as (agent, _):
             await agent.initialize(
                 protocol_version=acp.PROTOCOL_VERSION,
                 client_capabilities=s.ClientCapabilities(),
             )
             session = await agent.new_session(cwd=str(self.root))
-            for text in ("/model ollama fixture:local", "/reasoning medium", "/model"):
+            for text in ("/model openai fixture:local", "/reasoning medium", "/model"):
                 result = await agent.prompt(
                     session.session_id, [s.TextContentBlock(text=text)]
                 )
@@ -91,7 +91,7 @@ class AcpTest(IsolatedAsyncioTestCase):
                 for u in client.updates
                 if isinstance(u, s.AgentMessageChunk)
             ]
-            self.assertEqual(responses[-1], "ollama / fixture:local · reasoning medium")
+            self.assertEqual(responses[-1], "openai / fixture:local · reasoning medium")
 
     async def test_image_replay(self):
         from base64 import b64encode

@@ -43,7 +43,7 @@ class LaunchTests(TestCase):
 
     def test_model_precedence_and_ephemeral_storage(self):
         for flags, env, expected in [
-            ([], {}, "legacy"),
+            ([], {}, ""),
             ([], {"VEGA_PUNK_MODEL": "default"}, "default"),
             (["--model", "chosen"], {"VEGA_PUNK_MODEL": "default"}, "chosen"),
         ]:
@@ -51,7 +51,7 @@ class LaunchTests(TestCase):
                 self.subTest(expected=expected),
                 patch.dict(
                     os.environ,
-                    {"ANTHROPIC_API_KEY": "key", "VEGA_MODEL": "legacy", **env},
+                    {"OPENAI_API_KEY": "key", "VEGA_MODEL": "legacy", **env},
                     clear=True,
                 ),
                 patch(
@@ -61,7 +61,7 @@ class LaunchTests(TestCase):
                         "serve",
                         "--ephemeral",
                         "--provider",
-                        "anthropic",
+                        "openai",
                         *flags,
                     ],
                 ),

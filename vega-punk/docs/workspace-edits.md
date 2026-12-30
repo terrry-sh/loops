@@ -15,7 +15,7 @@ the configured tools. Use `--no-commands` to disable shell access as well.
 [Command execution](commands.md)
 
 ```sh
-just serve --provider anthropic --model YOUR_MODEL_ID --allow-edits
+just serve --provider openai --model YOUR_MODEL_ID --allow-edits
 ```
 
 This is a backend-owned capability for the configured workspace and all its

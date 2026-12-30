@@ -45,7 +45,9 @@ class Panel:
         detail: str = "",
         blocks: Rows | None = None,
         selected: int = 0,
+        secret_url: str = "",
     ) -> None:
+        self.secret_url = secret_url
         self.title = title
         self.items = items
         self.choose = choose
@@ -114,7 +116,7 @@ def transcript(snapshot: w.Snapshot | w.ArchivedRun, expanded: bool) -> Rows:
             if rows:
                 rows.append(("gap", ""))
             user = message.role == "user"
-            role = "You" if user else "✦  Vega-punk"
+            role = "You" if user else "✦  Assistant"
             if ":job:" in message.message_id:
                 role = "Background job"
             if message.status != "complete":

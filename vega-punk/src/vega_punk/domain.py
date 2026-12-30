@@ -5,7 +5,9 @@ from typing import Literal
 
 from vega_punk.images import PromptImage
 
+# Prior provider IDs are still decodable in saved selections and request traces.
 type LiveProvider = Literal[
+    "google",
     "anthropic",
     "copilot",
     "openai",
@@ -19,16 +21,12 @@ type Provider = LiveProvider | Literal["embedded"]
 type Effort = Literal[
     "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"
 ]
-PROVIDERS: tuple[LiveProvider, ...] = (
-    "anthropic",
-    "copilot",
-    "openai",
-    "gemini",
-    "bedrock",
-    "openrouter",
-    "ollama",
-    "custom",
-)
+PROVIDERS: tuple[LiveProvider, ...] = ("openai", "copilot", "google")
+PROVIDER_LABELS = {
+    "openai": "OpenAI",
+    "copilot": "GitHub Copilot",
+    "google": "Google Gemini",
+}
 EFFORTS: tuple[Effort, ...] = (
     "default",
     "none",
@@ -57,7 +55,6 @@ class ToolCall:
     arguments_json: str
     # Provider continuation data stays in the active tool loop only.
     thought_signature: str | None = None
-    reasoning_details: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,12 +1,12 @@
 """Shared Chat Completions and Responses streaming adapters."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Never
 from uuid import uuid4
 
 import msgspec
 from aiohttp import ClientSession
-from eppect import Effect, fail, succeed
+from eppect import Effect, fail, from_awaitable, succeed
 
 from vega_punk.anthropic import Count, _object, request_limit
 from vega_punk.domain import (
@@ -96,9 +96,6 @@ def _chat_payload(
                     }
                     for call in entry.tool_calls
                 ]
-                details = entry.tool_calls[0].reasoning_details
-                if details:
-                    assistant["reasoning_details"] = msgspec.Raw(details)
             messages.append(assistant)
         else:
             messages.append(
@@ -124,10 +121,7 @@ def _chat_payload(
     if not request.tools and isinstance(config, EndpointConfig):
         payload.pop("tools")
     if config.reasoning != "default":
-        if provider == "openrouter":
-            payload["reasoning"] = {"effort": config.reasoning}
-        else:
-            payload["reasoning_effort"] = config.reasoning
+        payload["reasoning_effort"] = config.reasoning
     return payload
 
 
@@ -138,6 +132,7 @@ def _tool_output(content: str, is_error: bool) -> str:
 def _responses_payload(
     config: CopilotConfig | EndpointConfig, request: ModelRequest
 ) -> dict[str, object]:
+    plan = isinstance(config, EndpointConfig) and bool(config.plan_client)
     messages: list[dict[str, object]] = []
     for entry in request.messages:
         if isinstance(entry, UserMessage):
@@ -148,6 +143,7 @@ def _responses_payload(
             messages.extend(
                 {
                     "type": "function_call",
+                    **({"namespace": "vega"} if plan else {}),
                     "call_id": call.call_id,
                     "name": call.name,
                     "arguments": _arguments(call.arguments_json),
@@ -170,6 +166,18 @@ def _responses_payload(
         "store": False,
         "stream": True,
     }
+    if plan:
+        del payload["max_output_tokens"]
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "namespace",
+                    "name": "vega",
+                    "description": "Workspace tools",
+                    "tools": payload["tools"],
+                }
+            ]
+        payload["instructions"] = request.instructions or "You are a coding assistant."
     if config.reasoning != "default":
         payload["reasoning"] = {"effort": config.reasoning}
     if request.instructions:
@@ -211,7 +219,6 @@ class _CallDelta(msgspec.Struct, frozen=True):
 class _ChatDelta(msgspec.Struct, frozen=True):
     content: str | None = None
     tool_calls: tuple[_CallDelta, ...] | None = None
-    reasoning_details: tuple[msgspec.Raw, ...] | None = None
 
 
 class _Choice(msgspec.Struct, frozen=True):
@@ -262,7 +269,6 @@ class _PendingCall:
 @dataclass
 class _ChatAssembler:
     provider: str = "copilot"
-    details: list[msgspec.Raw] = field(default_factory=list)
     done: bool = False
     stop_reason: str | None = None
     text: list[str] = field(default_factory=list)
@@ -295,8 +301,6 @@ class _ChatAssembler:
             raise ValueError("Choice after the finish reason")
         choice = event.choices[0]
         self.stop_reason = choice.finish_reason
-        if self.provider == "openrouter" and choice.delta.reasoning_details:
-            self.details.extend(choice.delta.reasoning_details)
         for delta in choice.delta.tool_calls or ():
             if delta.index >= 64:
                 raise ValueError("Too many tool calls in one reply")
@@ -309,7 +313,7 @@ class _ChatAssembler:
     def finish(self) -> ModelReply:
         if self.stop_reason == "length":
             return ModelReply(finish_reason="length", usage=self.usage)
-        if self.provider in ("gemini", "ollama"):
+        if self.provider == "google":
             if self.calls and self.stop_reason == "stop":
                 self.stop_reason = "tool_calls"
             for call in self.calls.values():
@@ -320,11 +324,6 @@ class _ChatAssembler:
         ):
             raise ValueError("Unexpected Chat Completions finish reason")
         calls = tuple(self.calls[index].finish() for index in sorted(self.calls))
-        if self.details and calls:
-            calls = (
-                replace(calls[0], reasoning_details=msgspec.json.encode(self.details)),
-                *calls[1:],
-            )
         return _reply("".join(self.text), calls, self.usage)
 
 
@@ -505,12 +504,31 @@ class CopilotOpenAIModel:
             return (
                 yield from fail(ModelError(f"Invalid or oversized {provider} request"))
             )
+        headers = self.config.inference_headers(request)
+        if isinstance(self.config, EndpointConfig) and self.config.plan_client:
+            from vega_punk.auth import connected
+
+            client = self.config.plan_client
+
+            async def authorization() -> str | ModelError:
+                try:
+                    credential = await connected(self.session, "openai")
+                    if credential.client_id == client:
+                        return "Bearer " + credential.token
+                except ValueError, OSError:
+                    pass
+                return ModelError("ChatGPT session unavailable. Use /login openai.")
+
+            token = yield from from_awaitable(authorization)
+            if isinstance(token, ModelError):
+                return (yield from fail(token))
+            headers["Authorization"] = token
         return (
             yield from stream_reply(
                 self.session,
                 self.endpoint,
                 payload,
-                self.config.inference_headers(request),
+                headers,
                 self.config.timeout_seconds,
                 provider,
                 assembler,

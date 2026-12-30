@@ -34,16 +34,12 @@ def estimate_tokens(text: str) -> int:
 
 def estimate_message_tokens(message: Message) -> int:
     if isinstance(message, AssistantMessage) and any(
-        c.reasoning_details or c.thought_signature for c in message.tool_calls
+        c.thought_signature for c in message.tool_calls
     ):
         # Provider continuations are opaque to the text tokenizer.
-        plain = tuple(
-            replace(c, reasoning_details=None, thought_signature=None)
-            for c in message.tool_calls
-        )
+        plain = tuple(replace(c, thought_signature=None) for c in message.tool_calls)
         return estimate_message_tokens(replace(message, tool_calls=plain)) + sum(
-            (len(c.reasoning_details or b"") + len(c.thought_signature or "")) // 3
-            for c in message.tool_calls
+            len(c.thought_signature or "") // 3 for c in message.tool_calls
         )
     if isinstance(message, UserMessage) and message.images:
         pixels = sum((i.width * i.height + 749) // 750 + 85 for i in message.images)

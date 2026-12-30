@@ -19,8 +19,8 @@ test.beforeAll(async () => {
   await writeFile(join(root, "README.md"), "# Hello\n\n```python\nprint(42)\n```\n<img src=x onerror=alert(1)>\n[bad](javascript:alert(1))");
   server = spawn(resolve("../../.venv/bin/python"), [resolve("../tests/fixture_cli.py"),
     "serve", "--root", root, "--web-dist", resolve("dist"), "--port", String(port),
-    "--no-commands", "--ephemeral", "--provider", "ollama", "--model", "fixture",
-  ], { env: { ...process.env, XDG_CONFIG_HOME: root }, stdio: ["ignore", "pipe", "inherit"] });
+    "--no-commands", "--ephemeral", "--provider", "openai", "--model", "fixture",
+  ], { env: { ...process.env, OPENAI_API_KEY: "fixture", GEMINI_API_KEY: "fixture", XDG_CONFIG_HOME: root }, stdio: ["ignore", "pipe", "inherit"] });
   const [output] = await once(server.stdout!, "data");
   token = /Access token: (\S+)/.exec(String(output))![1]!;
 });
@@ -308,13 +308,13 @@ test("session model and effort survive reattachment without affecting new tabs",
   await connect(page);
   await page.getByRole("button", {name:"Choose model"}).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog.getByLabel("Provider").locator("option")).toHaveCount(8);
-  await dialog.getByLabel("Provider").selectOption("bedrock");
+  await expect(dialog.getByLabel("Provider").locator("option")).toHaveCount(3);
+  await dialog.getByLabel("Provider").selectOption("google");
   await dialog.getByLabel("Model ID").fill("changed");
   await dialog.getByLabel("Reasoning effort").selectOption("high");
   await dialog.getByText("Apply model").click();
   await expect(page.getByLabel("Choose model")).toContainText("changed · high");
-  await expect(page.locator(".footnote")).toContainText("bedrock");
+  await expect(page.locator(".footnote")).toContainText("google");
   await page.reload();
   await expect(page.getByLabel("Choose model")).toContainText("changed · high");
   await page.getByLabel("New session tab").click();
@@ -325,7 +325,7 @@ test("plain CLI launch waits for a model and keeps the unsent draft", async ({pa
   const live = spawn(resolve("../../.venv/bin/vega-punk"), [
     "serve", "--root", root, "--web-dist", resolve("dist"), "--port", String(port + 1),
     "--no-commands", "--ephemeral",
-  ], { env: { ...process.env, XDG_CONFIG_HOME: root, VEGA_PUNK_MODEL: "", VEGA_PUNK_PROVIDER: "ollama" },
+  ], { env: { ...process.env, OPENAI_API_KEY: "fixture", GEMINI_API_KEY: "fixture", XDG_CONFIG_HOME: root, VEGA_PUNK_MODEL: "", VEGA_PUNK_PROVIDER: "openai" },
     stdio: ["ignore", "pipe", "inherit"] });
   try {
     const [output] = await once(live.stdout!, "data");
@@ -336,7 +336,7 @@ test("plain CLI launch waits for a model and keeps the unsent draft", async ({pa
     await page.locator("#prompt").fill("Keep my draft");
     await page.locator("#prompt").press("Enter");
     const picker = page.getByRole("dialog");
-    await expect(picker.getByLabel("Provider")).toHaveValue("ollama");
+    await expect(picker.getByLabel("Provider")).toHaveValue("openai");
     await picker.getByLabel("Model ID").fill("local");
     await picker.getByText("Apply model").click();
     await expect(page.getByLabel("Choose model")).toContainText("local");

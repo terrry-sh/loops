@@ -154,7 +154,7 @@ Cancelling a run or recovering an interrupted run clears its pending question.
 With `vega.model`, initialization lists `providers` and the launch defaults.
 Send `session/model` with the server instance, mutation and session IDs,
 `expected_seq` and a `selection` such as
-`{"provider":"ollama","model":"local","reasoning":"default"}`.
+`{"provider":"openai","model":"gpt-4.1","reasoning":"default"}`.
 An idle session with no queued prompts accepts the change and emits
 `session/updated`. A null snapshot selection uses the launch defaults.
 

@@ -29,8 +29,8 @@ def _shared_options() -> ArgumentParser:
     shared.add_argument(
         "--provider",
         choices=PROVIDERS,
-        help="Launch provider (defaults to ollama). Use /model to select a model in the session.",
-        default=os.environ.get("VEGA_PUNK_PROVIDER", "ollama"),
+        help="Launch provider (defaults to openai). Use /model to select a model in the session.",
+        default=os.environ.get("VEGA_PUNK_PROVIDER", "openai"),
     )
     shared.add_argument(
         "--model", help="Model ID for the selected provider (or VEGA_PUNK_MODEL)"
@@ -54,9 +54,9 @@ def _shared_options() -> ArgumentParser:
     )
     shared.add_argument(
         "--compaction-mode",
-        choices=("summary", "native"),
+        choices=("summary",),
         default="summary",
-        help="Use LLM summaries or Anthropic signed checkpoints",
+        help="Use model-generated conversation summaries",
     )
     shared.add_argument(
         "--background-compaction",
@@ -279,7 +279,6 @@ def _policy(arguments: Namespace, parser: ArgumentParser) -> WorkspacePolicy:
     allow_webfetch: bool = arguments.allow_webfetch
     extra_tools: list[ExtraToolName] = arguments.extra_tool
     context_window: int | None = arguments.context_window
-    compaction_mode: str = arguments.compaction_mode
     background_compaction: bool = arguments.background_compaction
     no_auto_compaction: bool = arguments.no_auto_compaction
     compaction_reserve: int | None = arguments.compaction_reserve
@@ -306,7 +305,6 @@ def _policy(arguments: Namespace, parser: ArgumentParser) -> WorkspacePolicy:
             context_window_tokens=context_window,
             compaction=CompactionSettings(
                 auto=not no_auto_compaction,
-                native=compaction_mode == "native",
                 background=background_compaction,
                 reserve_tokens=compaction_reserve,
                 keep_recent_tokens=compaction_keep_recent,
@@ -323,10 +321,6 @@ def _model_config(arguments: Namespace, parser: ArgumentParser) -> ModelConfig:
     provider: str = arguments.provider
     selected: str | None = arguments.model
     model = selected or os.environ.get("VEGA_PUNK_MODEL", "")
-    if not model and provider == "anthropic":
-        model = os.getenv("VEGA_MODEL", "")
-    if not model and provider != "ollama":
-        parser.error(f"--provider {provider} requires --model or VEGA_PUNK_MODEL")
     reasoning: Effort = arguments.reasoning_effort
     base: str | None = arguments.base_url
     tokens: int = arguments.max_tokens

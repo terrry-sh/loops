@@ -5,9 +5,10 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
+from typing import Never
 
 from aiohttp import ClientSession, DummyCookieJar
-from eppect import Fiber, Layer, ManagedRuntime, RateLimiter
+from eppect import Effect, Fiber, Layer, ManagedRuntime, RateLimiter, fail
 
 from vega_punk import wire as w
 from vega_punk.anthropic import AnthropicConfig, AnthropicModel, anthropic_layer
@@ -15,7 +16,14 @@ from vega_punk.background_jobs import BackgroundJobs
 from vega_punk.checkpoints import Checkpoints
 from vega_punk.controller import Controller
 from vega_punk.copilot import CopilotConfig, open_copilot_model
-from vega_punk.domain import Provider, RunError, RunResult
+from vega_punk.domain import (
+    ModelError,
+    ModelReply,
+    ModelRequest,
+    Provider,
+    RunError,
+    RunResult,
+)
 from vega_punk.durable_controller import DurableController
 from vega_punk.extension_host import ExtensionHost
 from vega_punk.file_io import run_owned
@@ -36,6 +44,11 @@ from vega_punk.tool_config import JOB_TOOLS
 from vega_punk.tools import Tool, ToolRegistry
 from vega_punk.workspace import WorkspacePolicy, workspace_tools
 from vega_punk.workspace_diff import WorkspaceDiff
+
+
+class _Disconnected:
+    def generate(self, request: ModelRequest) -> Effect[ModelReply, ModelError, Never]:
+        return fail(ModelError("Sign in and choose a model first."))
 
 
 def workspace_identity(root: Path, config: ModelConfig | None) -> StoreIdentity:
@@ -90,7 +103,7 @@ async def open_workspace(
     state_file: Path | None = None,
 ) -> AsyncIterator[Controller]:
     if model_config is None and model_override is None:
-        model_config = configure("ollama", "")
+        model_config = configure("openai", "")
     root = root.resolve(strict=True)
     instructions = await run_owned(lambda _: project_instructions(root))
     async with AsyncExitStack() as stack:
@@ -147,7 +160,11 @@ async def open_workspace(
                 transport,
                 policy.context_window_tokens,
             )
-        if isinstance(model_config, EndpointConfig):
+        if isinstance(model_config, (EndpointConfig, CopilotConfig)) and not (
+            model_config.token and model
+        ):
+            model_layer = Layer.succeed(ModelKey, _Disconnected())
+        elif isinstance(model_config, EndpointConfig):
             assert controller.pool is not None
             model_layer = Layer.succeed(
                 ModelKey, endpoint_model(controller.pool.session, model_config)
@@ -229,7 +246,7 @@ async def open_workspace(
                 "Context window must exceed the model output and compaction reserves"
             )
 
-        if controller.pool and model:
+        if controller.pool and model and not isinstance(actual_model, _Disconnected):
             controller.pool.models[controller.pool.default] = Binding(
                 actual_model,
                 controller.context_window_tokens,

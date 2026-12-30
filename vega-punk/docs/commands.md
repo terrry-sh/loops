@@ -6,7 +6,7 @@ Select `bash_job`, `monitor` and `run_command` individually in
 from a task.
 
 ```sh
-just serve --provider anthropic --model YOUR_MODEL_ID
+just serve --provider openai --model YOUR_MODEL_ID
 ```
 
 Use `--no-commands` to disable the command tools, or `--allow-commands` to

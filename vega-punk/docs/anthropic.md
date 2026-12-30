@@ -1,6 +1,6 @@
 # Anthropic model adapter
 
-The first live adapter targets the Claude Messages API. It uses aiohttp and
+This adapter supports Claude Messages through Copilot and direct Python embedding. It uses aiohttp and
 msgspec, which are installed with Vega-punk.
 
 `anthropic_layer(AnthropicConfig(model=..., api_key=...))` provides the Model
@@ -43,30 +43,7 @@ fixture and prove request serialization, error redaction, timeout, cancellation
 releasing a single-slot connection, and scoped client cleanup. No paid API request
 is required or performed by tests.
 
-## Local web app
-
-Set ANTHROPIC_API_KEY in the backend environment and run:
-
-```sh
-just serve --provider anthropic --model YOUR_MODEL_ID
-```
-
-VEGA_MODEL can supply the explicit model ID instead of --model. --max-tokens
-defaults to 4096 and --model-timeout to 120 seconds. Invalid configuration fails
-before the server starts. API keys are never CLI arguments.
-
-The backend remains bound to loopback. In live mode the browser shows the model
-ID and streams responses while showing
-successful-run token usage in Activity. On POSIX the CLI starts with Bash only.
-Use [`vega-punk config`](../README.md#configure-tools) to select additional
-[workspace edits](workspace-edits.md) and [host commands](commands.md).
-
-Prompts, successful conversation history, and tool results leave the machine
-for the provider.
-
-Initialization advertises provider/model and the vega.run instructions extension.
-See [model switching](../README.md#choose-a-model). A different model must support any signed
-checkpoints you retain. Use `--ephemeral` for process-local sessions. Provider failures currently display a safe generic run failure.
+For CLI and web provider options, see [Choose a model](../README.md#choose-a-model).
 
 References: [Messages API](https://platform.claude.com/docs/en/api/messages/create),
 [tool definitions](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools),

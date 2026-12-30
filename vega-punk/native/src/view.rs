@@ -90,19 +90,84 @@ fn hints(keys: &str, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-fn logo(f: &mut Frame, r: Rect) {
-    const NAME: [(&str, &str); 5] = [
-        ("                     ", "                ▄    "),
-        ("█   █ ▄▀▀▄ ▄▀▀█ ▄▀▀█ ", "█▀▀▄ █  █ █▀▀▄  █ ▄▀ "),
-        ("▀▄ ▄▀ █▀▀▀ █  █ █  █ ", "█  █ █  █ █  █  █▀▄  "),
-        (" ▀▄▀  ▀▄▄▀ ▀▄▄█ ▀▄▄█ ", "█▄▄▀ ▀▄▄█ █  █  █  █ "),
-        ("            ▄▄▀      ", "█                    "),
+// Two square pixels per terminal cell. The apple sits in the parting.
+fn professor(f: &mut Frame, r: Rect) {
+    const FACE: [&str; 26] = [
+        "...............b..lll............",
+        "................blll.............",
+        ".............rrr.rrr.............",
+        "............rwwrrrrrd............",
+        "............rwrrrrrrd............",
+        ".......w....rrrrrrrdd....w.......",
+        ".......www...rrrdrdd...www.......",
+        "...ww..wwwwwwssssssswwwwww..ww...",
+        "....wwwwwwwwwpppppppwwwwwwwww....",
+        ".....wwwwssspppppppppssswwww.....",
+        "..wwwwwwsspppppppppppppsswwwwww..",
+        "...wwwwssppwwwwpppwwwwppsswwww...",
+        "....wwwwppwwwwpppppwwwwppwwww....",
+        "..wwwwwsppbbbbpppppbbbbppswwwww..",
+        ".wwwwwsspbwwwwbpppbwwwwbpsswwwww.",
+        ".....ssspbwbbwbpppbwbbwbpsss.....",
+        "...wwspppbwbbwbpppbwbbwbpppsww...",
+        "....wspopwbbbbppopwbbbbwpopsw....",
+        ".....sppphhpppooooopphhpppss.....",
+        "......sspppwwwwwwwwwwwpppss......",
+        ".....ssspwwwwwwwwwwwwwwwpsss.....",
+        "........wwwwssbbbbbsswwww........",
+        ".......wwsspppbhhhbpppssww.......",
+        "............ppphhhppp............",
+        "..........wwwooooooowww..........",
+        ".........wwwwpmmbmmpwwww.........",
     ];
-    for (i, (a, b)) in NAME.iter().enumerate() {
-        f.render_widget(
-            Line::from(vec![(*a).fg(MINT).bold(), (*b).fg(INK).bold()]).centered(),
-            row(r, i as u16),
-        );
+    fn pixel(code: u8) -> Color {
+        match code {
+            b'w' => Color::Rgb(255, 250, 232),
+            b's' => Color::Rgb(176, 193, 215),
+            b'p' => Color::Rgb(255, 212, 163),
+            b'o' => Color::Rgb(221, 143, 100),
+            b'h' => Color::Rgb(250, 126, 123),
+            b'b' => Color::Rgb(61, 44, 55),
+            b'r' => Color::Rgb(255, 76, 73),
+            b'd' => Color::Rgb(190, 43, 66),
+            b'l' => Color::Rgb(153, 224, 100),
+            b'm' => MINT,
+            _ => BG,
+        }
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        let ink = [
+            "╲ ◢◤",
+            "▄██▄██▄",
+            "█▀█████",
+            "▄    ▀█▄█▀    ▄",
+            "╲▄▄  ▀███████████▀  ▄▄╱",
+            "▀█████▀▀       ▀▀█████▀",
+            "▄████▀ ▄███   ███▄ ▀████▄",
+            "◢███▌ ╭───╮ ╭───╮ ▐███◣",
+            "▀▀◤( │ ● ├─┤ ● │ )◥▀▀",
+            "◢██◣ ╰───╯▲╰───╯ ◢██◣",
+            "◥ ◢█████████████◣ ◤",
+            "▀▀▀╲  ◡  ╱▀▀▀",
+            "▄███◢◣███▄",
+        ];
+        for (i, line) in ink.into_iter().enumerate() {
+            f.render_widget(Line::from(line).centered(), row(r, i as u16));
+        }
+        return;
+    }
+    for (i, pair) in FACE.as_chunks::<2>().0.iter().enumerate() {
+        let pixels =
+            pair[0]
+                .bytes()
+                .zip(pair[1].bytes())
+                .map(|(top, bottom)| match (top, bottom) {
+                    (b'.', b'.') => " ".fg(BG),
+                    (b'.', _) => "▄".fg(pixel(bottom)),
+                    _ if top == bottom => "█".fg(pixel(top)),
+                    _ => "▀".fg(pixel(top)).bg(pixel(bottom)),
+                });
+        f.render_widget(Line::from_iter(pixels).centered(), row(r, i as u16));
     }
 }
 
@@ -166,14 +231,20 @@ pub fn draw(f: &mut Frame, v: View, e: &mut Editor, doc: &mut Document) {
     let height = (input.lines.len().min(max_rows as usize) as u16).max(1);
     let panel_h = height + if compact { 1 } else { 4 };
     let panel_y = if home {
-        let y = ((top.height.saturating_sub(panel_h + 9)) / 2 + 7).min(top.height - panel_h - 1);
-        if lane.width >= 44 && y >= 7 {
-            logo(f, Rect::new(lane.x, y - 7, lane.width, 5));
+        let free = top.height - panel_h - 1;
+        let large = free >= 15 && lane.width >= 33;
+        let art_h = if large { 13 } else { 3 };
+        let y = (free + art_h + 2) / 2;
+        let start = y - art_h - 2;
+        if large {
+            professor(f, Rect::new(lane.x, start, lane.width, art_h));
         } else {
-            f.render_widget(
-                Line::from("✦  vega-punk".fg(MINT).bold()).centered(),
-                row(lane, y - 3),
-            );
+            for (i, line) in ["🍎".fg(RED), "彡( •ᴗ• )ミ".fg(INK), "╰─ ʚɞ ─╯".fg(MINT)]
+                .into_iter()
+                .enumerate()
+            {
+                f.render_widget(Line::from(line).centered(), row(lane, start + i as u16));
+            }
         }
         y
     } else {
@@ -185,16 +256,7 @@ pub fn draw(f: &mut Frame, v: View, e: &mut Editor, doc: &mut Document) {
         let first = if compact { 1 } else { 2 };
         let body = Rect::new(lane.x, first, lane.width, panel_y.saturating_sub(first + 1));
         scrolled = doc.render(f, body);
-        let head = if lane.width < 55 {
-            Line::from("✦  vega-punk".fg(MINT).bold())
-        } else {
-            Line::from(vec![
-                "✦  ".fg(MINT),
-                "vega-punk".fg(INK).bold(),
-                "   /   ".fg(SUBTLE),
-                clean(&v.title).fg(MUTED),
-            ])
-        };
+        let head = Line::from(vec!["✦  ".fg(MINT), clean(&v.title).fg(INK).bold()]);
         let mut status = vec![];
         if v.busy {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

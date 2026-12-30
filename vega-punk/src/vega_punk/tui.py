@@ -13,6 +13,7 @@ from uuid import uuid4
 import msgspec
 from PIL import Image, ImageGrab
 
+from vega_punk import auth
 from vega_punk import wire as w
 from vega_punk._terminal import Document, Editor, Screen, preview
 from vega_punk.controller import (
@@ -20,12 +21,13 @@ from vega_punk.controller import (
     MutationParams,
     ResourceLimit,
 )
-from vega_punk.domain import EFFORTS, PROVIDERS
+from vega_punk.domain import EFFORTS, PROVIDER_LABELS, PROVIDERS
 from vega_punk.images import FORMATS, MAX_IMAGES, MAX_INPUT_BYTES, MAX_PIXELS
 from vega_punk.providers import selection_command
 from vega_punk.rex import Rex
 from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.session_transfer import recent_run, write_export
+from vega_punk.tui_auth import Connections
 from vega_punk.tui_inspection import render_inspection
 from vega_punk.tui_views import Panel, Rows, View, branch_rows, changes, transcript
 from vega_punk.workspace import WorkspacePolicy
@@ -79,6 +81,11 @@ class TerminalApp:
         self._notice = ""
         self._body = Document()
         self.panels: list[Panel] = []
+        self.connections = (
+            Connections(controller.pool, self.panels, self._catalog)
+            if controller.pool
+            else None
+        )
         self.running = True
 
     @property
@@ -108,6 +115,8 @@ class TerminalApp:
                 await self.action_new_session()
             yield
         finally:
+            if self.connections:
+                await self.connections.cancel()
             if worker:
                 self.controller.on_run_update = None
                 worker.cancel()
@@ -122,13 +131,22 @@ class TerminalApp:
         )
         if self.controller.storage_status == "failed" and self.rex:
             self.rex.storage_failed()
+        changed = False
+        if self.connections and self.connections.changed:
+            changed = True
+            self.connections.changed = False
+            if self.connections.notice:
+                self._notice = self.connections.notice
+                self.connections.notice = ""
         if view is self._snapshot:
-            return False
+            return changed
         old = self._snapshot
         self._snapshot = view
         self.session_id = view.session_id if view else None
         switched = self.session_id != (old.session_id if old else None)
         if switched:
+            if self.connections:
+                await self.connections.cancel()
             self._body = Document()
             self._suggestion = 0
             self.panels.clear()
@@ -155,10 +173,21 @@ class TerminalApp:
         storage = "saved" if c.durable_sessions else "ephemeral"
         v = View(c.workspace_label, f"{policy}  ·  {storage}", notice=self._notice)
         if c.storage_status == "failed":
-            v.notice = "Session storage failed. Restart Vega-punk to continue."
+            v.notice = "Session storage failed. Restart to continue."
         if self.panels:
             panel = self.panels[-1]
             panel.display(v)
+            if panel.secret_url:
+                v.hints = "Ctrl+O open in browser|Enter verify and save"
+                masked = Editor()
+                masked.load_text("•" * min(24, len(panel.editor.text)))
+                return v, masked, panel.body
+            if (
+                self.connections
+                and self.connections.pending
+                and not self.connections.pending.done()
+            ):
+                v.hints = "Esc cancel"
             return v, panel.editor, panel.body
 
         v.title = s.title if s else "New session"
@@ -166,7 +195,7 @@ class TerminalApp:
         if c.pool:
             choice = (s.selection if s else None) or c.pool.default
             v.model = (
-                f"{choice.model}  ·  {choice.provider}  ·  {choice.reasoning}"
+                f"{choice.model}  ·  {PROVIDER_LABELS.get(choice.provider, choice.provider)}  ·  {choice.reasoning}"
                 if choice.model
                 else "Choose model  Alt+M"
             )
@@ -176,7 +205,9 @@ class TerminalApp:
             if self._plan
             else "Ask a question or describe a change…"
         )
-        v.hints = "Ctrl+K actions|Tab mode|Ctrl+T sessions|Enter newline|Ctrl+Q quit"
+        v.hints = "Ctrl+K actions|Alt+L login|Tab mode|Ctrl+T sessions|Ctrl+Q quit"
+        if not self.connections:
+            v.hints = v.hints.replace("Alt+L login|", "")
         if not s:
             v.placeholder = "Ctrl+N to create a session"
             v.editable = False
@@ -230,6 +261,9 @@ class TerminalApp:
         if not prefix.startswith("/") or "\n" in prefix:
             return []
         commands = [
+            ("/login", "Connect a provider"),
+            ("/connect", "Connect a provider"),
+            ("/logout", "Remove saved credentials"),
             ("/model", "Choose provider and model"),
             ("/reasoning", "Set reasoning effort"),
             ("/tree", "Browse conversation branches"),
@@ -320,7 +354,15 @@ class TerminalApp:
         try:
             if self.panels:
                 if key == "escape":
-                    self.panels.pop()
+                    current = self.panels[-1]
+                    if self.connections:
+                        await self.connections.cancel()
+                    if current in self.panels:
+                        self.panels.pop()
+                elif key == "ctrl+o" and self.panels[-1].secret_url:
+                    if not await auth.browser(self.panels[-1].secret_url):
+                        self._notice = "Open the key page in your browser."
+
                 else:
                     await self.panels[-1].handle(key, data)
             else:
@@ -392,7 +434,21 @@ class TerminalApp:
                 await self._answer_pending(s, q, self._answer.text)
             else:
                 self._answer.edit(key, data)
+        elif key == "enter" and self.prompt.text.split()[:1] in (
+            ["/login"],
+            ["/connect"],
+            ["/logout"],
+            ["/model"],
+            ["/models"],
+        ):
+            await self.action_send()
         elif key == "ctrl+s":
+            await self.action_send()
+        elif key == "alt+enter" and self.prompt.text.split()[:1] in (
+            ["/login"],
+            ["/connect"],
+            ["/logout"],
+        ):
             await self.action_send()
         elif key == "alt+enter":
             await self._submit(s, self.prompt.text, queue=True)
@@ -412,6 +468,8 @@ class TerminalApp:
             self._prompts(s)
         elif key == "ctrl+p":
             self._draft_plan(s)
+        elif key in ("alt+l", "logout"):
+            self._login(s, logout=key == "logout")
         elif key == "alt+m":
             self._model(s)
         elif key == "alt+k":
@@ -469,6 +527,8 @@ class TerminalApp:
                 [
                     ("Recall a prompt", "Alt+H"),
                     ("Choose model", "Alt+M"),
+                    ("Connect a provider", "Alt+L"),
+                    ("Sign out", "logout"),
                     ("Commands, prompts and skills", "Alt+K"),
                     ("Toggle build / plan", "Tab"),
                     ("Draft implementation task", "Ctrl+P"),
@@ -595,41 +655,77 @@ class TerminalApp:
             )
         )
 
+    def _login(
+        self, s: w.Snapshot, provider: str = "", *, logout: bool = False
+    ) -> None:
+        if not self.connections or s.active_run_id or s.follow_ups:
+            raise ValueError("Sign in from an idle live session.")
+        self.connections.show(provider, logout=logout)
+
+    def _catalog(self, name: str, rows: Rows) -> None:
+        async def select(i: int, text: str) -> None:
+            self._effort(name, rows[i][0] if i < len(rows) else "")
+
+        self.panels.append(
+            Panel(
+                PROVIDER_LABELS[name] + "  /  Model",
+                [*rows, ("Enter model ID manually", "")],
+                select,
+                search=True,
+            )
+        )
+
+    def _effort(self, name: str, initial: str) -> None:
+        s = self._snapshot
+        pool = self.controller.pool
+        assert s and pool
+        current = s.selection or pool.default
+
+        async def apply(j: int, model: str) -> None:
+            choice = selection_command(["/model", name, model, EFFORTS[j]], current)
+            await self._select_model(s, choice)
+            self.panels.clear()
+
+        self.panels.append(
+            Panel(
+                PROVIDER_LABELS[name] + "  /  Model ID and reasoning effort",
+                [(effort, "") for effort in EFFORTS],
+                apply,
+                placeholder="Enter a model ID",
+                initial=initial,
+                selected=EFFORTS.index(current.reasoning)
+                if current.provider == name
+                else 0,
+                detail="History, tool results and images go to this provider.",
+            )
+        )
+
     def _model(self, s: w.Snapshot) -> None:
         pool = self.controller.pool
-        if not pool or s.active_run_id or s.follow_ups:
+        if not pool or not self.connections or s.active_run_id or s.follow_ups:
             self._notice = "Choose an idle live session with no queued prompts."
             return
         current = s.selection or pool.default
 
         async def provider(i: int, text: str) -> None:
             name = PROVIDERS[i]
-            same = name == current.provider
-
-            async def apply(j: int, model: str) -> None:
-                choice = selection_command(["/model", name, model, EFFORTS[j]], current)
-                await self._select_model(s, choice)
-                self.panels.clear()
-
-            self.panels.append(
-                Panel(
-                    f"{name}  /  Model ID and reasoning effort",
-                    [(effort, "") for effort in EFFORTS],
-                    apply,
-                    placeholder="Enter a model ID",
-                    initial=current.model if same else "",
-                    selected=EFFORTS.index(current.reasoning) if same else 0,
-                    detail="History, tool results and images go to this provider.",
-                )
-            )
+            source = pool.source(name)
+            if source == "sign in":
+                self._login(s, name)
+            elif source in ("saved", "ChatGPT") and self.connections:
+                self.connections.browse(name)
+            else:
+                self._effort(name, current.model if current.provider == name else "")
 
         self.panels.append(
             Panel(
                 "Choose provider",
-                [(p, "current" if p == current.provider else "") for p in PROVIDERS],
+                [(self.connections.label(p), pool.source(p)) for p in PROVIDERS],
                 provider,
                 search=True,
-                selected=PROVIDERS.index(current.provider),
+                selected=PROVIDERS.index(current.provider)
+                if current.provider in PROVIDERS
+                else 0,
             )
         )
 
@@ -659,7 +755,18 @@ class TerminalApp:
             return
         prompt = self.prompt.text
         cmd = prompt.split()
-        if cmd == ["/reload"]:
+        if cmd and cmd[0] in ("/login", "/connect", "/logout"):
+            self.prompt.load_text("")
+            if len(cmd) > 2:
+                raise ValueError(
+                    "Use /login [provider]. Enter keys only in the masked field."
+                )
+            self._login(
+                s, cmd[1].lower() if len(cmd) == 2 else "", logout=cmd[0] == "/logout"
+            )
+        elif cmd == ["/models"]:
+            self._model(s)
+        elif cmd == ["/reload"]:
             catalog = await self.controller.reload_config()
             self._notice = (
                 catalog.warning
@@ -707,6 +814,15 @@ class TerminalApp:
         ):
             self._model(s)
             return
+        if self.controller.pool and not s.active_run_id:
+            pool = self.controller.pool
+            choice = s.selection or pool.default
+            if (
+                choice.provider in PROVIDERS
+                and pool.source(choice.provider) == "sign in"
+            ):
+                self._login(s, choice.provider)
+                return
         items: tuple[w.Input, ...] = () if compact else self._images
         if prompt.strip():
             items += (w.TextInput(text=prompt),)

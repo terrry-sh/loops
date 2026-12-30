@@ -20,6 +20,15 @@ _TENANT_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com")
 type Route = Literal["/v1/messages", "/responses", "/chat/completions"]
 
 
+def validate_github_host(host: str) -> str:
+    host = host.lower()
+    if host != "github.com" and not _TENANT_HOST.fullmatch(host):
+        raise ValueError(
+            "Use github.com or a tenant.ghe.com hostname for COPILOT_GITHUB_HOST"
+        )
+    return host
+
+
 @dataclass(frozen=True, slots=True)
 class CopilotConfig:
     model: str
@@ -30,22 +39,15 @@ class CopilotConfig:
     reasoning: Effort = "default"
 
     def __post_init__(self) -> None:
-        if not self.model or any(character.isspace() for character in self.model):
+        if any(character.isspace() for character in self.model):
             raise ValueError("Supply a nonempty model ID without whitespace")
-        if not self.token or any(
-            not 33 <= ord(character) <= 126 for character in self.token
-        ):
+        if any(not 33 <= ord(character) <= 126 for character in self.token):
             raise ValueError("Supply a nonempty Copilot token without whitespace")
         if not 1 <= self.max_tokens <= 65536:
             raise ValueError("max_tokens must be between 1 and 65536")
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
-        host = self.github_host.lower()
-        if host != "github.com" and not _TENANT_HOST.fullmatch(host):
-            raise ValueError(
-                "Use github.com or a tenant.ghe.com hostname for COPILOT_GITHUB_HOST"
-            )
-        object.__setattr__(self, "github_host", host)
+        object.__setattr__(self, "github_host", validate_github_host(self.github_host))
 
     def headers(self) -> dict[str, str]:
         return {
@@ -136,7 +138,7 @@ async def _get_json[T](
             if response.status in (401, 403):
                 raise ValueError(
                     f"Copilot {resource} denied access (HTTP {response.status}). "
-                    "Check COPILOT_GITHUB_HOST, COPILOT_GITHUB_TOKEN, and the account's Copilot access."
+                    f"Check access on {config.github_host}, your Copilot seat and organization policy."
                 )
             if response.status != 200:
                 raise ValueError(
@@ -220,8 +222,27 @@ async def _discover_route(
     )
 
 
+async def copilot_models(
+    session: ClientSession, config: CopilotConfig
+) -> list[tuple[str, str]]:
+    endpoint = await _resolve_api_endpoint(session, config)
+    catalog = await _get_json(
+        session, config, f"{endpoint}/models", "model catalog", _Catalog
+    )
+    models = []
+    for entry in catalog.data:
+        try:
+            _route(entry)
+        except ValueError:
+            continue
+        models.append((entry.id, ""))
+    return models
+
+
 @asynccontextmanager
 async def open_copilot_model(config: CopilotConfig) -> AsyncIterator[Model]:
+    if not config.token or not config.model:
+        raise ValueError("Sign in and choose a Copilot model first.")
     async with ClientSession(
         cookie_jar=DummyCookieJar(),
         trust_env=False,
