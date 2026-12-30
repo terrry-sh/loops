@@ -21,15 +21,10 @@ Paste the credential in that field and press **Enter**. Keep secrets out of the 
 | Provider | Sign in from the terminal | Environment override |
 | --- | --- | --- |
 | `openai` | [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) on an eligible plan using a local browser, or paste an [API key](https://platform.openai.com/api-keys). | `OPENAI_API_KEY` |
-| `copilot` | Paste a [fine-grained personal token](https://github.com/settings/personal-access-tokens/new) with the **Copilot Requests** account permission. GitHub device sign-in is available with a configured OAuth app. | `COPILOT_GITHUB_TOKEN` |
+| `copilot` | Choose [GitHub.com or GitHub Enterprise](#github-copilot), then use GitHub CLI, device authorization or a fine-grained token. | `COPILOT_GITHUB_TOKEN` |
 | `google` | Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey) and paste it into the terminal. | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 
-For [GitHub device sign-in](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow),
-enable device flow on your GitHub OAuth app and set `VEGA_PUNK_GITHUB_CLIENT_ID`
-to its public client ID before launching. Enter the displayed code on GitHub.
-Your account and the app need access to Copilot inference.
-
-The terminal checks access by requesting available models, saves the credential
+The terminal checks access by requesting available models, saves the connection
 and opens a searchable model list. Select a model, choose reasoning effort with
 ↑/↓ and press **Enter**. To switch later, use **Alt+M** or `/model`. With
 environment credentials, enter a model ID directly. In the web app use
@@ -153,13 +148,16 @@ with Cargo through Maturin. The existing Rust toolchain used for Eppect is
 enough.
 
 Press **Ctrl+K** to search actions. Use **↑/↓** to move, **Enter** to select
-and **Esc** to go back. In the composer, type `/` to see matching commands.
-Choose with **↑/↓** and complete with **Tab**. You can edit the result before
-sending.
+and **Esc** to go back. Type `/` in the composer to see matching commands.
+Use **↑/↓** to choose, **Tab** to complete a name and **Enter** to run it.
+When you select a partial match for a workspace command, prompt, skill or
+`/compact`, the first **Enter** fills in its name so you can add arguments.
+Press **Enter** again to send it. **Esc** dismisses the suggestions and
+keeps your draft. Use `/commands` to search built-ins and workspace commands.
 
 | Keys | Action |
 | --- | --- |
-| **Ctrl+S** / **Enter** | Send the draft / insert a newline |
+| **Ctrl+S** / **Enter** | Send the draft / run a slash command or insert a newline in ordinary text |
 | **Tab** | Switch between Build and Plan when no completion is showing |
 | **Alt+L** | Connect a provider and check available models |
 | **Alt+M** | Choose a provider, model and reasoning effort |
@@ -484,33 +482,40 @@ other worktree frontends, have separate limits.
 
 ### GitHub Copilot
 
-**Copilot Enterprise on GitHub.com** uses the regular `/login copilot` flow.
-Vega-punk asks GitHub for the account’s Copilot API endpoint and uses it
-for the model catalog and inference. This supports the [Enterprise and
-Business routing domains](https://docs.github.com/en/enterprise-cloud%40latest/copilot/reference/copilot-allowlist-reference).
-The model picker skips entries disabled by policy.
+Run `/connect copilot` or `/login copilot` in the TUI. Choose where you sign in.
 
-**GitHub Enterprise Cloud with data residency** uses a dedicated
-[`*.ghe.com` hostname](https://docs.github.com/en/enterprise-cloud%40latest/copilot/how-tos/copilot-in-your-ide/set-up-copilot/authenticate-to-ghecom).
-Replace `octocorp.ghe.com` with your tenant’s hostname and launch the TUI.
+- **GitHub.com** covers personal accounts and Business or Enterprise seats on
+  github.com. The client uses the [Copilot endpoint returned by GitHub](https://docs.github.com/en/enterprise-cloud%40latest/copilot/reference/copilot-allowlist-reference).
+- **GitHub Enterprise** prompts for your [Enterprise Cloud tenant](https://docs.github.com/en/enterprise-cloud%40latest/copilot/how-tos/copilot-in-your-ide/set-up-copilot/authenticate-to-ghecom).
+  Enter a domain such as `octocorp.ghe.com` or `https://octocorp.ghe.com/`.
+  The client accepts Copilot inference only on `copilot-api.<tenant>.ghe.com`.
+  Self-hosted GitHub Enterprise Server domains are unsupported.
 
-```sh
-export COPILOT_GITHUB_HOST=octocorp.ghe.com
-vega-punk tui
-```
+Choose how to authenticate on the selected host.
 
-Run `/login copilot` and check the hostname shown in the dialog. Use a
-fine-grained token from that tenant with **Copilot Requests** permission,
-or set `VEGA_PUNK_GITHUB_CLIENT_ID` before launch for a device-flow OAuth app
-registered on that tenant. Your organization must allow the authentication
-method and grant your account access to Copilot.
+- **Use GitHub CLI** uses the active [`gh` account](https://cli.github.com/manual/gh_auth_login)
+  for that host. If you need to sign in, enter the displayed one-time code
+  in the browser. Vega-punk remembers the host and username and requests
+  the [account token from `gh`](https://cli.github.com/manual/gh_auth_token)
+  when needed. GitHub CLI manages the token. `/logout copilot` disconnects
+  Vega-punk and leaves your GitHub CLI login intact.
+- **Sign in with GitHub** starts [device authorization](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
+  when `VEGA_PUNK_GITHUB_CLIENT_ID` contains the public ID of a device-enabled
+  OAuth app for this host. Without that variable, **Sign in with OAuth app**
+  lets you enter the public client ID in the TUI.
+- **Paste fine-grained token** accepts a personal token with **Copilot Requests**
+  permission. Press **Ctrl+O** to open the selected host’s token page.
 
-Keep the same `COPILOT_GITHUB_HOST` when restarting or running `serve` or
-`acp`. You can also supply the matching token with `COPILOT_GITHUB_TOKEN`.
-Each host has its own saved credential. Signing out with `/logout copilot`
-only removes the current host’s credential. For a dedicated tenant, the
-client only accepts the Copilot API endpoint on `copilot-api.<tenant>.ghe.com`.
-Self-hosted GitHub Enterprise Server domains are unsupported.
+Your organization must grant Copilot access and allow the chosen sign-in
+method. After successful verification the TUI opens the model picker and
+remembers the host for future launches, including `serve` and `acp`.
+Each host has its own credentials. To switch back, select the host in
+`/login copilot` and choose **Use saved connection**. Reselect a model before
+sending existing history to a different host.
+
+For a fixed deployment, set `COPILOT_GITHUB_HOST` to bypass the host picker.
+An explicit `COPILOT_GITHUB_TOKEN` uses that host or defaults to github.com,
+regardless of the last interactive login.
 
 ### Further reading
 

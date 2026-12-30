@@ -15,6 +15,7 @@ import msgspec
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from filelock import AsyncFileLock
 
+from vega_punk import github_cli
 from vega_punk.copilot import CopilotConfig, copilot_models, validate_github_host
 from vega_punk.tool_config import config_path
 
@@ -51,6 +52,12 @@ class Credential(msgspec.Struct, frozen=True):
     expires_at: float = 0
     scopes: str = ""
     id_token: str = ""
+    github_cli_user: str = ""
+
+    def for_storage(self) -> Credential:
+        if self.github_cli_user:
+            return Credential("", github_cli_user=self.github_cli_user)
+        return self
 
     def __repr__(self) -> str:
         return "Credential(<hidden>)"
@@ -64,6 +71,7 @@ class Registration(msgspec.Struct, frozen=True):
 class Accounts(msgspec.Struct):
     host: str = msgspec.field(default_factory=lambda: uuid4().urn)
     registration: Registration | None = None
+    github_host: str = "github.com"
     credentials: dict[str, Credential] = msgspec.field(default_factory=dict)
 
 
@@ -298,6 +306,11 @@ async def connected(
     if not credential:
         raise ValueError(
             f"Sign in with /login {provider} or set the provider environment key."
+        )
+    if provider == "copilot" and credential.github_cli_user:
+        user = credential.github_cli_user
+        return Credential(
+            await github_cli.token(github_host, user), github_cli_user=user
         )
     if (
         credential.client_id

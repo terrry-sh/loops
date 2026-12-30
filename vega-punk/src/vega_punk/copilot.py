@@ -29,6 +29,19 @@ def validate_github_host(host: str) -> str:
     return host
 
 
+def enterprise_host(value: str) -> str:
+    """Accept a tenant name or its HTTPS root, never arbitrary OAuth endpoints."""
+    raw = value.strip()
+    if raw.lower().startswith("https://"):
+        raw = raw[8:]
+    try:
+        return validate_github_host(raw.removesuffix("/"))
+    except ValueError:
+        raise ValueError(
+            "Enter a host like octocorp.ghe.com or its HTTPS URL."
+        ) from None
+
+
 @dataclass(frozen=True, slots=True)
 class CopilotConfig:
     model: str

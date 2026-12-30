@@ -13,7 +13,7 @@ from aiohttp import ClientSession
 from vega_punk import wire as w
 from vega_punk.anthropic import AnthropicConfig, AnthropicModel
 from vega_punk.auth import BASES, connected, credential_key, load
-from vega_punk.copilot import CopilotConfig, open_copilot_model
+from vega_punk.copilot import CopilotConfig, open_copilot_model, validate_github_host
 from vega_punk.domain import EFFORTS, PROVIDERS, Effort, LiveProvider, ModelRequest
 from vega_punk.services import Model
 
@@ -138,6 +138,15 @@ def selection_command(parts: list[str], current: w.Selection) -> w.Selection:
     return choice
 
 
+def default_github_host() -> str:
+    if "COPILOT_GITHUB_HOST" in os.environ:
+        return validate_github_host(os.environ["COPILOT_GITHUB_HOST"])
+    if os.getenv("COPILOT_GITHUB_TOKEN"):
+        # An environment token has no connection to a previously saved tenant.
+        return "github.com"
+    return validate_github_host(load().github_host)
+
+
 def configure(
     provider: str,
     model: str,
@@ -164,9 +173,7 @@ def configure(
             key,
             max_tokens,
             timeout,
-            github_host
-            if github_host is not None
-            else os.getenv("COPILOT_GITHUB_HOST", "github.com"),
+            github_host if github_host is not None else default_github_host(),
             reasoning,
         )
     base = (
@@ -211,23 +218,42 @@ class ModelPool:
         self.models: dict[w.Selection, Binding] = {}
         self.lock = asyncio.Lock()
         self.saved_keys: dict[str, bytes] = {}
-        self.github_host = (
-            config.github_host
-            if isinstance(config, CopilotConfig)
-            else os.getenv("COPILOT_GITHUB_HOST", "github.com").lower()
+        self._github_host = (
+            config.github_host if isinstance(config, CopilotConfig) else None
         )
 
+    @property
+    def github_host(self) -> str:
+        if self._github_host is None:
+            self._github_host = default_github_host()
+        return self._github_host
+
+    def activate_copilot(self, host: str) -> None:
+        # Keep the workspace's launch destination immutable for unselected sessions.
+        self._github_host = validate_github_host(host)
+        self.invalidate("copilot")
+
     def credential_key(self, provider: str) -> str:
-        return credential_key(provider, self.github_host)
+        return (
+            credential_key(provider, self.github_host)
+            if provider == "copilot"
+            else provider
+        )
 
     def connection(self, provider: str) -> EndpointConfig | CopilotConfig:
         config = (
             self.config
             if provider == self.default.provider
-            else configure(provider, "", github_host=self.github_host)
+            else configure(
+                provider,
+                "",
+                github_host=self.github_host if provider == "copilot" else None,
+            )
         )
         if isinstance(config, AnthropicConfig):
             raise ValueError("Unsupported provider")
+        if isinstance(config, CopilotConfig) and config.github_host != self.github_host:
+            return replace(config, github_host=self.github_host, token="")
         return config
 
     def source(self, provider: str) -> str:
@@ -255,6 +281,10 @@ class ModelPool:
                 provider = selection.provider
                 if provider in self.saved_keys:
                     active = load().credentials.get(self.credential_key(provider))
+                    if active and active.github_cli_user and provider == "copilot":
+                        active = await connected(
+                            self.session, provider, github_host=self.github_host
+                        )
                     if (
                         not active
                         or sha256(active.token.encode()).digest()
@@ -264,28 +294,24 @@ class ModelPool:
                 if selection in self.models:
                     return self.models[selection]
                 validate_selection(selection)
-                if selection.provider == self.default.provider:
-                    config = replace(
-                        self.config,
-                        model=selection.model,
-                        reasoning=selection.reasoning,
-                    )
-                else:
-                    config = configure(
-                        selection.provider,
-                        selection.model,
-                        selection.reasoning,
-                        github_host=self.github_host,
-                        max_tokens=self.config.max_tokens,
-                        timeout=self.config.timeout_seconds,
-                    )
+                config: ModelConfig = replace(
+                    self.connection(provider),
+                    model=selection.model,
+                    reasoning=selection.reasoning,
+                    max_tokens=self.config.max_tokens,
+                    timeout_seconds=self.config.timeout_seconds,
+                )
                 if not isinstance(config, AnthropicConfig) and not config.token:
                     if self.source(selection.provider) == "custom host":
                         raise ValueError(
                             f"Set {KEYS[selection.provider]} for your custom host"
                         )
                     credential = await connected(
-                        self.session, selection.provider, github_host=self.github_host
+                        self.session,
+                        selection.provider,
+                        github_host=config.github_host
+                        if isinstance(config, CopilotConfig)
+                        else "github.com",
                     )
                     self.saved_keys[provider] = sha256(
                         credential.token.encode()

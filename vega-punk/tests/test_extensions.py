@@ -454,3 +454,38 @@ class ExtensionTests(IsolatedAsyncioTestCase):
             )
             view = await wait_idle(c, sid, 2)
             self.assertEqual(view.runs[-1].status, "completed")
+
+    async def test_terminal_enter_runs_workspace_commands_and_prompts(self):
+        (self.folder / "commands").mkdir()
+        (self.folder / "prompts").mkdir()
+        (self.folder / "commands/review.md").write_text("Review $1")
+        (self.folder / "prompts/audit.md").write_text("Audit {{file}}")
+        model = Recording()
+        async with self.workspace(model) as c:
+            app = TerminalApp(c)
+            async with terminal(app) as keys:
+                await keys.paste("/revi")
+                await keys.press("enter")
+                self.assertEqual(app.prompt.text, "/review ")
+                self.assertFalse(app._snapshot.runs)
+                await keys.paste('"some file"')
+                await keys.press("enter")
+                view = await wait_idle(c, app.session_id, 1)
+                self.assertEqual(view.messages[0].parts[0].text, "Review some file")
+                await keys.pause()
+                await keys.paste("/prompt au")
+                await keys.press("tab")
+                self.assertEqual(app.prompt.text, "/prompt audit ")
+                await keys.paste("file=lib.py")
+                await keys.press("enter")
+                await wait_idle(c, app.session_id, 2)
+                self.assertEqual(
+                    model.requests[-1].messages[-1].content, "Audit lib.py"
+                )
+                await keys.pause()
+                (self.folder / "commands/another.md").write_text("Another command")
+                await keys.paste("/reload")
+                await keys.press("enter")
+                self.assertIn("Reloaded 3 commands", keys.screen)
+                await keys.paste("/an")
+                self.assertIn("› /another", keys.screen)

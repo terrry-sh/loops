@@ -22,6 +22,7 @@ from vega_punk.controller import (
     ResourceLimit,
 )
 from vega_punk.domain import EFFORTS, PROVIDER_LABELS, PROVIDERS
+from vega_punk.extension_config import NAME
 from vega_punk.images import FORMATS, MAX_IMAGES, MAX_INPUT_BYTES, MAX_PIXELS
 from vega_punk.providers import selection_command
 from vega_punk.rex import Rex
@@ -31,6 +32,31 @@ from vega_punk.tui_auth import Connections
 from vega_punk.tui_inspection import render_inspection
 from vega_punk.tui_views import Panel, Rows, View, branch_rows, changes, transcript
 from vega_punk.workspace import WorkspacePolicy
+
+# Both the inline menu and /commands use these names. Only /compact goes to
+# the model controller. Local commands must never be sent as chat or follow-ups.
+_LOCAL = {
+    "/login": "Connect a provider",
+    "/connect": "Connect a provider",
+    "/logout": "Remove saved credentials",
+    "/model": "Choose provider and model",
+    "/models": "Browse available models",
+    "/reasoning": "Set reasoning effort",
+    "/tree": "Browse conversation branches",
+    "/commands": "Browse commands, prompts and skills",
+    "/reload": "Refresh configuration",
+    "/undo": "Preview a rewind",
+    "/redo": "Preview reapplying changes",
+}
+_BUILTINS = {**_LOCAL, "/compact": "Summarize conversation history"}
+
+
+def _slash(text: str) -> str:
+    """Recognize a command word without treating absolute paths as commands."""
+    if not text.lstrip().startswith("/"):
+        return ""
+    first = text.split(maxsplit=1)[0]
+    return first if first == "/" or NAME.fullmatch(first[1:]) else ""
 
 
 def _read_image(path: str | None) -> w.ImageInput:
@@ -78,6 +104,7 @@ class TerminalApp:
         self._plan = False
         self._expanded = False
         self._suggestion = 0
+        self._dismissed = False
         self._notice = ""
         self._body = Document()
         self.panels: list[Panel] = []
@@ -149,6 +176,7 @@ class TerminalApp:
                 await self.connections.cancel()
             self._body = Document()
             self._suggestion = 0
+            self._dismissed = False
             self.panels.clear()
             if self.rex:
                 self.rex.select(self._write_terminal, self.session_id)
@@ -248,41 +276,41 @@ class TerminalApp:
         if self._images:
             labels = "  ".join(i.image.label for i in self._images)
             v.detail = f"{v.detail}  {labels}  Alt+U remove".strip()
-        suggestions = self._completions()
-        if suggestions:
-            index = self._suggestion % len(suggestions)
-            command, description = suggestions[index]
-            v.detail = f"› {command}   {index + 1}/{len(suggestions)}   {description}"
-            v.hints = "Tab complete|↑↓ choose|Ctrl+K actions"
+        if not v.notice and (suggestions := self._completions()):
+            v.items = suggestions
+            v.selected = self._suggestion % len(suggestions)
+            v.hints = f"↑↓ choose {v.selected + 1}/{len(suggestions)}|Tab complete|Esc dismiss"
+        elif _slash(self.prompt.text):
+            v.hints = "Enter run|Ctrl+K actions"
         return v, self.prompt, self._body
+
+    def _workspace_commands(self) -> Rows:
+        host = self.controller.extensions
+        if not host or not host.current:
+            return []
+        return [
+            (item.slash, item.description)
+            for item in host.current.catalog.commands
+            if item.slash not in _BUILTINS
+        ]
 
     def _completions(self) -> Rows:
         prefix = self.prompt.text
-        if not prefix.startswith("/") or "\n" in prefix:
+        if self._dismissed or not prefix.startswith("/") or "\n" in prefix:
             return []
-        commands = [
-            ("/login", "Connect a provider"),
-            ("/connect", "Connect a provider"),
-            ("/logout", "Remove saved credentials"),
-            ("/model", "Choose provider and model"),
-            ("/reasoning", "Set reasoning effort"),
-            ("/tree", "Browse conversation branches"),
-            ("/commands", "Browse commands, prompts and skills"),
-            ("/reload", "Refresh configuration"),
-            ("/compact", "Summarize conversation history"),
-            ("/undo", "Preview a rewind"),
-            ("/redo", "Preview reapplying changes"),
-        ]
-        host = self.controller.extensions
-        if host and host.current:
-            commands.extend(
-                (item.slash, item.description) for item in host.current.catalog.commands
-            )
-        return [
-            (name, label)
-            for name, label in commands
-            if name.startswith(prefix) and name != prefix
-        ]
+        matches: Rows = []
+        for name, description in [*_BUILTINS.items(), *self._workspace_commands()]:
+            if name == prefix:
+                # Exact commands win over longer matches, such as /model and /models.
+                matches.insert(0, (name, description))
+            elif name.startswith(prefix):
+                matches.append((name, description))
+        return matches
+
+    def _complete(self, name: str) -> None:
+        self.prompt.load_text(name + " ")
+        self._suggestion = 0
+        self._dismissed = False
 
     def preview(self, width: int = 100, height: int = 30) -> str:
         return preview(*self.frame(), width, height)
@@ -385,6 +413,9 @@ class TerminalApp:
             await self._sessions()
         elif not s:
             return
+        elif key == "escape" and not s.question and self._completions():
+            self._dismissed = True
+            self._suggestion = 0
         elif key == "escape":
             if s.active_run_id:
                 await self.controller.mutate(
@@ -434,20 +465,10 @@ class TerminalApp:
                 await self._answer_pending(s, q, self._answer.text)
             else:
                 self._answer.edit(key, data)
-        elif key == "enter" and self.prompt.text.split()[:1] in (
-            ["/login"],
-            ["/connect"],
-            ["/logout"],
-            ["/model"],
-            ["/models"],
-        ):
-            await self.action_send()
-        elif key == "ctrl+s":
-            await self.action_send()
-        elif key == "alt+enter" and self.prompt.text.split()[:1] in (
-            ["/login"],
-            ["/connect"],
-            ["/logout"],
+        elif (
+            key == "ctrl+s"
+            or (key == "enter" and _slash(self.prompt.text))
+            or (key == "alt+enter" and _slash(self.prompt.text) in _LOCAL)
         ):
             await self.action_send()
         elif key == "alt+enter":
@@ -456,10 +477,7 @@ class TerminalApp:
             suggestions := self._completions()
         ):
             if key == "tab":
-                self.prompt.load_text(
-                    suggestions[self._suggestion % len(suggestions)][0] + " "
-                )
-                self._suggestion = 0
+                self._complete(suggestions[self._suggestion % len(suggestions)][0])
             else:
                 self._suggestion += 1 if key == "down" else -1
         elif key in ("tab", "backtab", "mode"):
@@ -508,6 +526,7 @@ class TerminalApp:
             await self._rollback(s, key == "redo")
         else:
             self._suggestion = 0
+            self._dismissed = False
             self.prompt.edit(key, data)
 
     def _palette(self) -> None:
@@ -663,12 +682,14 @@ class TerminalApp:
         self.connections.show(provider, logout=logout)
 
     def _catalog(self, name: str, rows: Rows) -> None:
+        assert self.connections
+
         async def select(i: int, text: str) -> None:
             self._effort(name, rows[i][0] if i < len(rows) else "")
 
         self.panels.append(
             Panel(
-                PROVIDER_LABELS[name] + "  /  Model",
+                self.connections.label(name) + "  /  Model",
                 [*rows, ("Enter model ID manually", "")],
                 select,
                 search=True,
@@ -678,7 +699,7 @@ class TerminalApp:
     def _effort(self, name: str, initial: str) -> None:
         s = self._snapshot
         pool = self.controller.pool
-        assert s and pool
+        assert s and pool and self.connections
         current = s.selection or pool.default
 
         async def apply(j: int, model: str) -> None:
@@ -688,7 +709,7 @@ class TerminalApp:
 
         self.panels.append(
             Panel(
-                PROVIDER_LABELS[name] + "  /  Model ID and reasoning effort",
+                self.connections.label(name) + "  /  Model ID and reasoning effort",
                 [(effort, "") for effort in EFFORTS],
                 apply,
                 placeholder="Enter a model ID",
@@ -730,19 +751,32 @@ class TerminalApp:
         )
 
     async def _commands(self) -> None:
-        catalog = await self.controller.reload_config()
+        catalog = (
+            await self.controller.reload_config()
+            if self.controller.extensions
+            else None
+        )
+        options = [*self._workspace_commands(), *_BUILTINS.items()]
 
         async def insert(i: int, text: str) -> None:
-            self.prompt.load_text(catalog.commands[i].slash + " " + self.prompt.text)
+            name = options[i][0]
             self.panels.clear()
+            if name in _LOCAL and self._snapshot:
+                await self._local(self._snapshot, [name])
+            elif name == "/compact":
+                await self._dispatch("compact")
+            else:
+                self.prompt.load_text(name + " " + self.prompt.text)
 
-        detail = catalog.warning or "Tools  ·  " + ", ".join(catalog.tools)
-        if not catalog.commands:
-            detail = "No commands or skills found.  " + detail
+        detail = (
+            (catalog.warning or "Tools  ·  " + ", ".join(catalog.tools))
+            if catalog
+            else ""
+        )
         self.panels.append(
             Panel(
                 "Commands, prompts and skills",
-                [(c.slash + "   " + c.description, "") for c in catalog.commands],
+                options,
                 insert,
                 search=True,
                 detail=detail,
@@ -754,51 +788,87 @@ class TerminalApp:
         if not s or s.question:
             return
         prompt = self.prompt.text
-        cmd = prompt.split()
-        if cmd and cmd[0] in ("/login", "/connect", "/logout"):
+        suggestions = self._completions()
+        if suggestions:
+            selected = suggestions[self._suggestion % len(suggestions)][0]
+            if selected != prompt:
+                self._complete(selected)
+                # A partial match must not accidentally start a billable run.
+                if selected not in _LOCAL:
+                    return
+                prompt = selected
+        self._suggestion = 0
+        self._dismissed = False
+        name = _slash(prompt)
+        if name in _LOCAL:
+            if name in ("/login", "/connect", "/logout"):
+                self.prompt.load_text("")
+            await self._local(s, prompt.split())
             self.prompt.load_text("")
+            return
+        if name:
+            prompt = prompt.lstrip()
+            if name == "/":
+                await self._commands()
+                self.prompt.load_text("")
+                return
+            if name != "/compact" and not self.controller.extensions:
+                raise ValueError("Unknown command. Use /commands to list commands.")
+        await self._submit(s, prompt)
+
+    async def _local(self, s: w.Snapshot, cmd: list[str]) -> None:
+        name = cmd[0]
+        if name in ("/login", "/connect", "/logout"):
             if len(cmd) > 2:
                 raise ValueError(
-                    "Use /login [provider]. Enter keys only in the masked field."
+                    f"Use {name} [provider]. Enter keys only in the masked field."
                 )
             self._login(
-                s, cmd[1].lower() if len(cmd) == 2 else "", logout=cmd[0] == "/logout"
+                s, cmd[1].lower() if len(cmd) == 2 else "", logout=name == "/logout"
             )
-        elif cmd == ["/models"]:
-            self._model(s)
-        elif cmd == ["/reload"]:
-            catalog = await self.controller.reload_config()
-            self._notice = (
-                catalog.warning
-                or f"Reloaded {len(catalog.commands)} commands and {len(catalog.tools)} tools"
-            )
-        elif cmd == ["/commands"]:
-            await self._commands()
-        elif cmd == ["/tree"]:
-            await self._sessions(tree=True)
-        elif cmd[:1] in (["/undo"], ["/redo"]):
+        elif name in ("/model", "/models", "/reasoning"):
+            pool = self.controller.pool
+            if not pool:
+                raise ValueError("Model switching requires a live provider.")
+            current = s.selection or pool.default
+            if len(cmd) == 1:
+                if (
+                    name == "/reasoning"
+                    and current.model
+                    and current.provider in PROVIDERS
+                    and not s.active_run_id
+                    and not s.follow_ups
+                ):
+                    self._effort(current.provider, current.model)
+                else:
+                    self._model(s)
+            else:
+                if name == "/models":
+                    cmd[0] = "/model"
+                await self._select_model(s, selection_command(cmd, current))
+        elif name in ("/undo", "/redo"):
             if len(cmd) > 1 and (
-                cmd[0] != "/undo"
+                name != "/undo"
                 or len(cmd) != 2
                 or not cmd[1].isdecimal()
                 or len(cmd[1]) > 15
             ):
                 raise ValueError("Use /undo, /undo RUN_NUMBER, or /redo.")
             await self._rollback(
-                s, cmd[0] == "/redo", int(cmd[1]) if len(cmd) == 2 else None
+                s, name == "/redo", int(cmd[1]) if len(cmd) == 2 else None
             )
-        elif self.controller.pool and cmd[:1] in (["/model"], ["/reasoning"]):
-            if cmd == ["/model"]:
-                self._model(s)
-            else:
-                await self._select_model(
-                    s,
-                    selection_command(cmd, s.selection or self.controller.pool.default),
-                )
-        else:
-            await self._submit(s, prompt)
-            return
-        self.prompt.load_text("")
+        elif len(cmd) > 1:
+            raise ValueError(f"{name} takes no arguments.")
+        elif name == "/reload":
+            catalog = await self.controller.reload_config()
+            self._notice = (
+                catalog.warning
+                or f"Reloaded {len(catalog.commands)} commands and {len(catalog.tools)} tools"
+            )
+        elif name == "/commands":
+            await self._commands()
+        elif name == "/tree":
+            await self._sessions(tree=True)
 
     async def _submit(
         self, s: w.Snapshot, prompt: str, *, queue: bool = False, compact: bool = False
@@ -808,20 +878,23 @@ class TerminalApp:
         if queue and not s.active_run_id:
             self._notice = "Queue a follow-up while a task is running."
             return
-        if (
-            self.controller.pool
-            and not (s.selection or self.controller.pool.default).model
-        ):
-            self._model(s)
-            return
-        if self.controller.pool and not s.active_run_id:
-            pool = self.controller.pool
+        pool = self.controller.pool
+        if pool and not s.active_run_id:
             choice = s.selection or pool.default
-            if (
+            if not choice.model or (
                 choice.provider in PROVIDERS
                 and pool.source(choice.provider) == "sign in"
             ):
-                self._login(s, choice.provider)
+                # Normally the controller checks extension syntax on submission.
+                # Report typos before prompting for a model or sign-in as well.
+                host = self.controller.extensions
+                if host and _slash(prompt) not in ("", "/compact"):
+                    await self.controller.reload_config()
+                    host.snapshot().config.expand(prompt)
+                if not choice.model:
+                    self._model(s)
+                else:
+                    self._login(s, choice.provider)
                 return
         items: tuple[w.Input, ...] = () if compact else self._images
         if prompt.strip():

@@ -366,7 +366,7 @@ class AuthTests(IsolatedAsyncioTestCase):
                 await keys.paste("/login copilot")
                 await keys.press("enter")
                 self.assertIn(host, keys.screen)
-                await keys.press("enter")
+                await keys.select("Paste fine-grained token")
                 with patch.object(auth, "browser", return_value=True) as browser:
                     await keys.press("ctrl+o")
                     browser.assert_awaited_once_with(
@@ -404,3 +404,162 @@ class AuthTests(IsolatedAsyncioTestCase):
                 )
                 with self.assertRaisesRegex(w.ProtocolError, "login"):
                     await controller.pool.resolve(choice)
+
+    async def test_interactive_enterprise_login_persists_only_after_verification(self):
+        from vega_punk.copilot import enterprise_host
+
+        for invalid in (
+            "http://example.ghe.com",
+            "evil.example.org",
+            "user@octocorp.ghe.com",
+            "https://octocorp.ghe.com:443",
+            "octocorp.ghe.com/a",
+            "https://octocorp.ghe.com?query",
+            "github.com.x.example",
+            "a.b.ghe.com",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                enterprise_host(invalid)
+        self.assertEqual(enterprise_host("https://github.com/"), "github.com")
+        host = "octocorp.ghe.com"
+        async with auth.update() as accounts:
+            accounts.credentials["copilot"] = auth.Credential("original")
+        async with open_workspace(self.root) as controller:
+            app = TerminalApp(controller)
+            async with terminal(app) as keys:
+                await keys.paste("/connect copilot")
+                await keys.press("enter")
+                self.assertIn("GitHub.com", keys.screen)
+                await keys.select("GitHub Enterprise")
+                await keys.paste("https://spoofed.invalid/")
+                await keys.press("enter")
+                self.assertIn("Enter a host", keys.screen)
+                await keys.press("ctrl+u")
+                await keys.paste("https://OctoCorp.GHE.com/")
+                await keys.press("enter")
+                self.assertIn(host, keys.screen)
+                await keys.select("Paste fine-grained token")
+                with patch.object(
+                    auth,
+                    "models",
+                    side_effect=[ValueError("No access"), [("available", "")]],
+                ) as verify:
+                    await keys.paste("denied")
+                    await keys.press("enter")
+                    await app.connections.pending
+                    await keys.pause()
+                    self.assertEqual(auth.load().github_host, "github.com")
+                    self.assertEqual(controller.pool.github_host, "github.com")
+                    self.assertNotIn("copilot:" + host, auth.load().credentials)
+                    await keys.paste("new-token")
+                    await keys.press("enter")
+                    await app.connections.pending
+                    await keys.pause()
+                    self.assertEqual(verify.await_args.kwargs["github_host"], host)
+                    self.assertIn("available", keys.screen)
+                    self.assertIn(host, keys.screen)
+                self.assertEqual(controller.pool.github_host, host)
+        self.assertEqual(configure("copilot", "").github_host, host)
+        with patch.dict(os.environ, COPILOT_GITHUB_TOKEN="env-key"):
+            self.assertEqual(configure("copilot", "").github_host, "github.com")
+        with patch.dict(os.environ, COPILOT_GITHUB_HOST="fixed.ghe.com"):
+            self.assertEqual(configure("copilot", "").github_host, "fixed.ghe.com")
+        async with open_workspace(self.root) as controller:
+            self.assertEqual(controller.pool.github_host, host)
+            app = TerminalApp(controller)
+            async with terminal(app) as keys:
+                await keys.paste("/login copilot")
+                await keys.press("enter")
+                self.assertIn(host, keys.screen)
+                await keys.select("GitHub.com")
+                with patch.object(
+                    auth, "models", return_value=[("original-model", "")]
+                ) as verify:
+                    await keys.select("Use saved connection")
+                    await app.connections.pending
+                    await keys.pause()
+                    self.assertEqual(verify.await_args.args[2].token, "original")
+                    self.assertEqual(
+                        verify.await_args.kwargs["github_host"], "github.com"
+                    )
+                self.assertEqual(controller.pool.github_host, "github.com")
+                self.assertEqual(auth.load().github_host, "github.com")
+                self.assertEqual(
+                    auth.load().credentials["copilot:" + host].token, "new-token"
+                )
+
+    async def test_github_cli_device_sign_in_and_reuse_without_saving_token(self):
+        # Use a disposable executable so the real user's gh credentials are never read.
+        gh = self.root / "gh"
+        gh.write_text("""#!/bin/sh
+[ "$GH_TOKEN" = "" ] && [ "$GH_ENTERPRISE_TOKEN" = "" ] || exit 3
+case "$*" in
+"auth status --active --hostname team.ghe.com") exit 1 ;;
+"auth login --web --skip-ssh-key --hostname team.ghe.com")
+    echo "! First copy your one-time code: ABCD-1234" >&2 ;;
+"api user --jq .login --hostname team.ghe.com") echo user_team ;;
+"auth token --user user_team --hostname team.ghe.com") echo gh-private-token ;;
+*) exit 2 ;;
+esac
+""")
+        gh.chmod(0o700)
+        os.environ.update(
+            PATH=str(self.root), GH_TOKEN="ignore", GH_ENTERPRISE_TOKEN="ignore"
+        )
+        async with open_workspace(self.root) as controller:
+            app = TerminalApp(controller)
+            async with terminal(app) as keys:
+                await keys.paste("/login copilot")
+                await keys.press("enter")
+                await keys.select("GitHub Enterprise")
+                await keys.paste("team.ghe.com")
+                await keys.press("enter")
+                code_shown = asyncio.Event()
+
+                async def browser(url):
+                    self.assertEqual(url, "https://team.ghe.com/login/device")
+                    await keys.pause()
+                    self.assertIn("ABCD-1234", keys.screen)
+                    code_shown.set()
+                    return True
+
+                with (
+                    patch.object(auth, "browser", side_effect=browser),
+                    patch.object(
+                        auth, "models", return_value=[("fixture", "")]
+                    ) as models,
+                ):
+                    await keys.select("Use GitHub CLI")
+                    await app.connections.pending
+                    await keys.pause()
+                    self.assertTrue(code_shown.is_set())
+                    self.assertEqual(
+                        models.await_args.args[2].token, "gh-private-token"
+                    )
+                    self.assertNotIn("gh-private-token", keys.screen)
+                self.assertNotIn("gh-private-token", auth.auth_file().read_text())
+        account = auth.load().credentials["copilot:team.ghe.com"]
+        self.assertEqual(account.github_cli_user, "user_team")
+        self.assertEqual(account.token, "")
+        restored = await auth.connected(
+            self.session, "copilot", github_host="team.ghe.com"
+        )
+        self.assertEqual(restored.token, "gh-private-token")
+
+    async def test_changing_default_copilot_host_requires_model_reselection(self):
+        from vega_punk.providers import Binding, destination
+
+        async with open_workspace(
+            self.root, model_config=configure("copilot", "example")
+        ) as controller:
+            app = TerminalApp(controller)
+            async with terminal(app):
+                pool = controller.pool
+                pool.activate_copilot("new.ghe.com")
+                changed = pool.connection("copilot")
+                self.assertEqual(changed.github_host, "new.ghe.com")
+                pool.models[pool.default] = Binding(
+                    AsyncMock(), 32768, destination(changed)
+                )
+                with self.assertRaisesRegex(w.ProtocolError, "endpoint changed"):
+                    controller.binding(app._snapshot)

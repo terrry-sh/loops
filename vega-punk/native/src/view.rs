@@ -5,7 +5,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Stylize},
     text::{Line, Span},
-    widgets::Block,
+    widgets::{Block, Clear},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -171,6 +171,36 @@ fn professor(f: &mut Frame, r: Rect) {
     }
 }
 
+// The composer stays focused while the selection scrolls through matching commands.
+fn command_menu(f: &mut Frame, area: Rect, v: &View) {
+    let count = area.height as usize;
+    let start = v
+        .selected
+        .saturating_sub(count / 2)
+        .min(v.items.len().saturating_sub(count));
+    f.render_widget(Clear, area);
+    for (i, (name, description)) in v.items.iter().enumerate().skip(start).take(count) {
+        let dest = row(area, (i - start) as u16);
+        let active = i == v.selected;
+        let (bg, ink, muted) = if active {
+            (MINT, BG, BG)
+        } else {
+            (PANEL, INK, MUTED)
+        };
+        f.render_widget(Block::new().bg(bg), dest);
+        let mut line = Line::from(vec![
+            if active { " › " } else { "   " }.fg(ink),
+            clean(name).fg(ink).bold(),
+        ]);
+        if line.width() + 6 < dest.width as usize {
+            let gap = 24usize.saturating_sub(line.width()).clamp(2, 20);
+            line.push_span(" ".repeat(gap));
+            line.push_span(clean(description).fg(muted));
+        }
+        f.render_widget(line, dest);
+    }
+}
+
 pub fn draw(f: &mut Frame, v: View, e: &mut Editor, doc: &mut Document) {
     let screen = f.area();
     f.render_widget(Block::new().bg(BG).fg(INK), screen);
@@ -230,7 +260,11 @@ pub fn draw(f: &mut Frame, v: View, e: &mut Editor, doc: &mut Document) {
     let max_rows = if compact { 1 } else { (top.height / 3).min(9) };
     let height = (input.lines.len().min(max_rows as usize) as u16).max(1);
     let panel_h = height + if compact { 1 } else { 4 };
-    let panel_y = if home {
+    let room = top.height - panel_h - 1;
+    let menu_h = (v.items.len().min(6) as u16).min(room.saturating_sub(1));
+    let panel_y = if home && menu_h > 0 {
+        (room + menu_h).div_ceil(2)
+    } else if home {
         let free = top.height - panel_h - 1;
         let large = free >= 15 && lane.width >= 33;
         let art_h = if large { 13 } else { 3 };
@@ -277,7 +311,13 @@ pub fn draw(f: &mut Frame, v: View, e: &mut Editor, doc: &mut Document) {
             MUTED
         })
     };
-    if panel_y > 0 {
+    if menu_h > 0 {
+        command_menu(
+            f,
+            Rect::new(lane.x, panel_y - menu_h, lane.width, menu_h),
+            &v,
+        );
+    } else if panel_y > 0 {
         let tail = if scrolled {
             "↓  Ctrl+End  latest"
         } else {
@@ -326,6 +366,7 @@ pub fn draw(f: &mut Frame, v: View, e: &mut Editor, doc: &mut Document) {
         f.set_cursor_position((x + input.column as u16, y + (input.row - start) as u16));
     }
     let action = match v.mode.as_str() {
+        _ if menu_h > 0 => "Enter  select",
         "Approval" => "Enter  decide",
         "Answer" => "Ctrl+S  answer",
         "Steer" => "Ctrl+S  steer",

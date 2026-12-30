@@ -168,3 +168,48 @@ class TerminalTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.app.prompt.text, "prefix: first\nline!")
         await self.keys.press("ctrl+n", "up")
         self.assertIn("No recent prompts", self.keys.screen)
+
+    async def test_slash_menu_navigation_and_local_enter(self):
+        await self.keys.paste("/")
+        self.assertIn("› /login", self.keys.screen)
+        self.assertIn("/model", self.keys.screen)
+        await self.keys.press("down")
+        self.assertIn("› /connect", self.keys.screen)
+        await self.keys.press("up", "up")
+        self.assertIn("› /compact", self.app.preview(28, 9))
+        await self.keys.press("escape")
+        self.assertEqual(self.app.prompt.text, "/")
+        self.assertNotIn("› /login", self.keys.screen)
+        await self.keys.paste("tr")
+        await self.keys.press("enter")
+        self.assertIn("Conversation tree", self.keys.screen)
+        self.assertEqual(self.app.prompt.text, "")
+        await self.keys.press("escape")
+        await self.keys.paste("/tree")
+        await self.keys.press("tab", "enter")
+        self.assertIn("Conversation tree", self.keys.screen)
+        await self.keys.press("escape")
+        await self.keys.paste("/commands")
+        await self.keys.press("enter")
+        self.assertIn("Commands, prompts and skills", self.keys.screen)
+        await self.keys.select("/tree")
+        self.assertIn("Conversation tree", self.keys.screen)
+        self.assertFalse(self.app._snapshot.runs)
+
+    async def test_slash_errors_do_not_submit_and_plain_enter_still_edits(self):
+        for text, key, message in [
+            ("/tree extra", "enter", "takes no arguments"),
+            ("/reload extra", "alt+enter", "takes no arguments"),
+            ("/undo bad", "enter", "Use /undo"),
+            ("/model foo", "ctrl+s", "live provider"),
+            ("/unknown", "enter", "Unknown command"),
+        ]:
+            self.app.prompt.load_text(text)
+            await self.keys.press(key)
+            self.assertIn(message, self.keys.screen)
+            self.assertEqual(self.app.prompt.text, text)
+            self.assertFalse(self.app._snapshot.runs)
+        for text in ["plain text", "/tmp/example.txt", "please run /tree"]:
+            self.app.prompt.load_text(text)
+            await self.keys.press("enter")
+            self.assertEqual(self.app.prompt.text, text + "\n")

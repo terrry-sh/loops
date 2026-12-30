@@ -51,7 +51,7 @@ from vega_punk.extension_tools import Actions
 from vega_punk.file_io import join_owned, run_owned
 from vega_punk.images import DEFAULT_PROMPT, MAX_IMAGES, MAX_INPUT_BYTES, PromptImage
 from vega_punk.planning import workspace_agent
-from vega_punk.providers import Binding, ModelPool
+from vega_punk.providers import Binding, ModelPool, destination
 from vega_punk.question import AskQuestion, QuestionPrompt
 from vega_punk.run_command import RunCommand
 from vega_punk.run_inspection import inspect_run, instruction_sections, record_request
@@ -651,7 +651,10 @@ class Controller:
             raise w.ProtocolError(
                 "unavailable", "Select a model before sending a message"
             )
-        if view.selection_endpoint and binding.endpoint_id != view.selection_endpoint:
+        expected = (
+            view.selection_endpoint if view.selection else destination(self.pool.config)
+        )
+        if expected and binding.endpoint_id != expected:
             raise w.ProtocolError(
                 "conflict",
                 "The configured endpoint changed. Select the model again to use this destination.",
