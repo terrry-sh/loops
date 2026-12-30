@@ -33,6 +33,21 @@ def estimate_tokens(text: str) -> int:
 
 
 def estimate_message_tokens(message: Message) -> int:
+    if isinstance(message, AssistantMessage) and any(
+        c.reasoning_details or c.thought_signature for c in message.tool_calls
+    ):
+        # Provider continuations are opaque to the text tokenizer.
+        plain = tuple(
+            replace(c, reasoning_details=None, thought_signature=None)
+            for c in message.tool_calls
+        )
+        return estimate_message_tokens(replace(message, tool_calls=plain)) + sum(
+            (len(c.reasoning_details or b"") + len(c.thought_signature or "")) // 3
+            for c in message.tool_calls
+        )
+    if isinstance(message, UserMessage) and message.images:
+        pixels = sum((i.width * i.height + 749) // 750 + 85 for i in message.images)
+        return pixels + estimate_message_tokens(replace(message, images=()))
     return 12 + estimate_tokens(msgspec.json.encode(message).decode())
 
 
@@ -40,6 +55,7 @@ def fixed_request_tokens(request: ModelRequest) -> int:
     return (
         64
         + estimate_tokens(request.instructions)
+        + estimate_tokens(request.summary_instructions)
         + sum(
             16 + estimate_tokens(tool.name + tool.description + tool.input_schema_json)
             for tool in request.tools

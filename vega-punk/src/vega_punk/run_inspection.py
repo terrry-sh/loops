@@ -5,20 +5,13 @@ from typing import Literal
 import msgspec
 
 from vega_punk import wire as w
-from vega_punk.demo_model import DEMO_QUESTION
 from vega_punk.domain import AssistantMessage, Message, UserMessage
+from vega_punk.images import describe
 from vega_punk.services import ModelStarted
 
 
-def instruction_sections(
-    project: str, task: str, demo: w.DemoOptions | None
-) -> tuple[w.InstructionSection, ...]:
+def instruction_sections(project: str, task: str) -> tuple[w.InstructionSection, ...]:
     sections: list[w.InstructionSection] = []
-    if demo is not None:
-        script = (
-            DEMO_QUESTION if demo.ask_question else f"vega-demo-file:{demo.read_path}"
-        )
-        sections.append(w.InstructionSection(source="demo", text=script + "\n"))
     if project:
         sections.append(
             w.InstructionSection(
@@ -50,7 +43,11 @@ def _inspect_message(
             source = "task"
         else:
             source = "history"
-        return w.InspectedMessage(role="user", source=source, text=message.content)
+        return w.InspectedMessage(
+            role="assistant" if message.signature else "user",
+            source=source,
+            text=describe(message.content, message.images),
+        )
     if isinstance(message, AssistantMessage):
         return w.InspectedMessage(
             role="assistant",
@@ -109,7 +106,13 @@ def record_request(trace: w.RunTrace, event: ModelStarted) -> w.RunTrace:
         messages=messages,
         tools=None if tools == _last_tools(trace.requests) else tools,
         keep_messages=offset if event.replace_messages else None,
-        instructions=request.instructions if event.compaction else None,
+        instructions=(
+            request.instructions + "\n" + request.summary_instructions
+            if request.summary_instructions
+            else request.instructions
+        )
+        if event.compaction
+        else None,
         context=w.ContextView(
             estimated_input_tokens=event.context.estimated_input_tokens,
             input_budget_tokens=event.context.input_budget_tokens,

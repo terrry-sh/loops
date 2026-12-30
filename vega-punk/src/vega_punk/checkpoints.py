@@ -1,10 +1,13 @@
-"""Local per-file checkpoints for dedicated workspace tools. Never exported."""
+"""Local per-file checkpoints for workspace edits and shell commands. Never exported."""
 
+import asyncio
 import difflib
+import logging
 import sqlite3
 import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
+import subprocess
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock
@@ -19,7 +22,10 @@ from vega_punk.edit_file import (
     _PreparedChange,
     _relative_path,
 )
+from vega_punk.file_io import join_owned, run_owned
+from vega_punk.git_snapshots import MAX_FILE, Change, GitSnapshots, Snapshot
 from vega_punk.patch import Patch
+from vega_punk.run_command import Bash, RunCommand
 from vega_punk.session_store import _write_transaction
 from vega_punk.tools import Tool
 
@@ -88,6 +94,12 @@ class _Entry:
             for line in lines
         ).encode()
         diff = preview[:limit].decode(errors="ignore")
+        if (
+            self.original_mode is not None
+            and self.final_mode is not None
+            and self.original_mode != self.final_mode
+        ):
+            diff = f"Mode {self.original_mode:04o} → {self.final_mode:04o}\n" + diff
         if len(preview) > limit:
             diff += "\n[Preview truncated]"
         return w.ChangeView(
@@ -104,7 +116,9 @@ class _Entry:
 
 class Checkpoints:
     def __init__(self, root: Path, state_file: Path | None) -> None:
-        self.files = WorkspaceFiles(root, max_bytes=16384)
+        self.files = WorkspaceFiles(root, max_bytes=MAX_FILE)
+        self.snapshots = GitSnapshots(root, state_file)
+        self._observing: dict[object, set[str]] = {}
         self.lock = Lock()
         self.db = sqlite3.connect(
             state_file or ":memory:", check_same_thread=False, autocommit=True
@@ -115,24 +129,120 @@ class Checkpoints:
             else:
                 self.db.execute("PRAGMA foreign_keys = OFF")
             self.db.execute(_SCHEMA)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS shell_checkpoint (
+                    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                    run_id TEXT NOT NULL, incomplete INTEGER NOT NULL,
+                    PRIMARY KEY(session_id, run_id)
+                ) WITHOUT ROWID
+            """)
         except BaseException:
             self.db.close()
             raise
+
+    def close(self) -> None:
+        self.snapshots.close()
+        self.db.close()
 
     def forget(self, session_id: str) -> None:
         # Persistent databases use the session foreign key.
         with self.lock:
             self.db.execute(
+                "DELETE FROM shell_checkpoint WHERE session_id=?", (session_id,)
+            )
+            self.db.execute(
                 "DELETE FROM file_checkpoint WHERE session_id=?", (session_id,)
             )
 
     def bind(self, tool: Tool, session_id: str, run_id: str) -> Tool:
+        if isinstance(tool, Bash):
+            return replace(
+                tool,
+                runner=replace(
+                    tool.runner, journal=lambda: self.command(session_id, run_id)
+                ),
+            )
+        if isinstance(tool, RunCommand):
+            return replace(tool, journal=lambda: self.command(session_id, run_id))
         if isinstance(tool, (EditFile, CreateFile, Patch)):
             files = replace(
                 tool.files, journal=lambda item: self.record(session_id, run_id, item)
             )
             return replace(tool, files=files)
         return tool
+
+    @asynccontextmanager
+    async def command(self, session_id: str, run_id: str) -> AsyncIterator[None]:
+        # The same hook surrounds foreground commands and managed jobs, including
+        # non-zero exits, timeouts and cancellation after child process cleanup.
+        token = object()
+        before = await run_owned(lambda _: self.snapshots.capture())
+        with self.lock:
+            self._observing[token] = set()
+        try:
+            yield
+        finally:
+            await join_owned(
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        self._finish_command, session_id, run_id, token, before
+                    )
+                )
+            )
+
+    def _finish_command(
+        self, session_id: str, run_id: str, token: object, before: Snapshot | None
+    ) -> None:
+        changes: list[Change] = []
+        incomplete = True
+        try:
+            after = self.snapshots.capture() if before else None
+            if before and after:
+                changes, incomplete = self.snapshots.changes(before, after)
+        except OSError, ValueError, subprocess.SubprocessError:
+            logging.getLogger(__name__).warning("Shell snapshot unavailable")
+        with self.lock:
+            # Do not assign edits already journaled by a concurrent tool to this command.
+            other_edits = self._observing.pop(token)
+            try:
+                with _write_transaction(self.db):
+                    for change in changes:
+                        if change.path in other_edits:
+                            incomplete = True
+                            continue
+                        self.db.execute(
+                            _UPSERT,
+                            (
+                                session_id,
+                                run_id,
+                                change.path,
+                                change.before,
+                                change.before_mode,
+                                change.after,
+                                change.after_mode,
+                            ),
+                        )
+                        for observed in self._observing.values():
+                            observed.add(change.path)
+                    self.db.execute(
+                        "INSERT INTO shell_checkpoint VALUES(?,?,?) ON CONFLICT(session_id,run_id) "
+                        "DO UPDATE SET incomplete=incomplete OR excluded.incomplete",
+                        (session_id, run_id, incomplete),
+                    )
+            except sqlite3.Error:
+                # The command already ran. Never invite a retry of its side effects.
+                logging.getLogger(__name__).warning("Could not store shell checkpoints")
+
+    def _incomplete(self, session_id: str, run_id: str) -> bool:
+        return bool(
+            cast(
+                object,
+                self.db.execute(
+                    "SELECT 1 FROM shell_checkpoint WHERE session_id=? AND run_id=? AND incomplete",
+                    (session_id, run_id),
+                ).fetchone(),
+            )
+        )
 
     @contextmanager
     def record(
@@ -157,6 +267,8 @@ class Checkpoints:
                     ),
                 )
                 yield
+                for observed in self._observing.values():
+                    observed.add(path)
         except sqlite3.Error as error:
             raise ValueError(
                 "Checkpoint failed. Inspect the file before retrying."
@@ -190,12 +302,119 @@ class Checkpoints:
                 view = entry.view(self.files, min(8192, budget))
                 views.append(view)
                 budget = max(0, budget - len(view.diff.encode()))
-            return w.Review(files=tuple(views))
+            return w.Review(
+                files=tuple(views),
+                incomplete=self._incomplete(params.session_id, params.run_id),
+            )
+
+    def rollback(
+        self,
+        session_id: str,
+        runs: tuple[tuple[str, bool], ...],
+        redo: bool,
+        confirm: bool,
+        cancelled: Event,
+    ) -> w.Review:
+        with self.lock:
+            # Join each file's history only when adjacent preimages and
+            # postimages match. Never erase an intervening outside edit.
+            merged: dict[str, _Entry] = {}
+            owners: dict[str, list[str]] = {}
+            mismatched: set[str] = set()
+            for run_id, edited in runs:
+                params = w.Changes(session_id=session_id, run_id=run_id)
+                changes = self._entries(params)
+                if (
+                    edited
+                    and not changes
+                    and not cast(
+                        object,
+                        self.db.execute(
+                            "SELECT 1 FROM file_checkpoint WHERE session_id=? AND run_id=?",
+                            (session_id, run_id),
+                        ).fetchone(),
+                    )
+                ):
+                    raise w.ProtocolError(
+                        "conflict", "This branch lacks the original file checkpoints"
+                    )
+                for change in changes:
+                    if bool(change.restored) != redo:
+                        mismatched.add(change.path)
+                    owners.setdefault(change.path, []).append(run_id)
+                    prior = merged.get(change.path)
+                    if prior:
+                        if (prior.final, prior.final_mode) != (
+                            change.original,
+                            change.original_mode,
+                        ):
+                            raise w.ProtocolError(
+                                "conflict", f"{change.path} was changed between runs"
+                            )
+                        change = replace(
+                            change,
+                            original=prior.original,
+                            original_mode=prior.original_mode,
+                            conflict=prior.conflict or change.conflict,
+                        )
+                    merged[change.path] = change
+            entries = [
+                e
+                for e in merged.values()
+                if e.conflict
+                or (e.original, e.original_mode) != (e.final, e.final_mode)
+            ]
+            # A net-zero edit has no filesystem transition or restore flag.
+            if any(e.path in mismatched for e in entries):
+                raise w.ProtocolError(
+                    "conflict", "A file was already restored. Review changes first."
+                )
+            if redo:
+                entries = [
+                    replace(
+                        e,
+                        original=e.final,
+                        original_mode=e.final_mode,
+                        final=e.original,
+                        final_mode=e.original_mode,
+                        restored=False,
+                    )
+                    for e in entries
+                ]
+            preview = tuple(
+                e.view(self.files, min(8192, 262144 // max(1, len(entries))))
+                for e in entries
+            )
+            if confirm and entries:
+                self._apply(session_id, owners, entries, cancelled, restore=not redo)
+            return w.Review(
+                files=preview,
+                incomplete=any(
+                    self._incomplete(session_id, run_id) for run_id, _ in runs
+                ),
+            )
 
     def _undo(self, params: w.Undo, entries: list[_Entry], cancelled: Event) -> None:
         selected = [e for e in entries if params.path is None or e.path == params.path]
         if not selected:
             raise w.ProtocolError("not_found", "No matching checkpoint for this run")
+        self._apply(
+            params.session_id,
+            {e.path: [params.run_id] for e in selected},
+            selected,
+            cancelled,
+            restore=True,
+        )
+
+    def _apply(
+        self,
+        session_id: str,
+        owners: dict[str, list[str]],
+        selected: list[_Entry],
+        cancelled: Event,
+        *,
+        restore: bool,
+    ) -> None:
         prepared = []
         try:
             for entry in selected:
@@ -208,9 +427,12 @@ class Checkpoints:
         for item in prepared:
             try:
                 with _write_transaction(self.db):
-                    self.db.execute(
-                        "UPDATE file_checkpoint SET restored=1 WHERE session_id=? AND run_id=? AND path=?",
-                        (params.session_id, params.run_id, item.change.path),
+                    self.db.executemany(
+                        "UPDATE file_checkpoint SET restored=? WHERE session_id=? AND run_id=? AND path=?",
+                        (
+                            (int(restore), session_id, run_id, item.change.path)
+                            for run_id in owners[item.change.path]
+                        ),
                     )
                     self.files._apply_prepared(item, cancelled)
             except (OSError, ValueError, sqlite3.Error) as error:

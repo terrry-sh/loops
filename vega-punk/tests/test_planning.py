@@ -6,11 +6,11 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from eppect import ExitFailure, run_async_exit, succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.domain import ModelReply, ToolCall
 from vega_punk.planning import UpdatePlan
-from vega_punk.runtime import open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
 
@@ -39,7 +39,7 @@ class PlanningTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             policy = WorkspacePolicy(

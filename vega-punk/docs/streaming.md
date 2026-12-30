@@ -31,8 +31,9 @@ initial limits, not a promise to accept every response allowed by max_tokens.
 
 Tools are only admitted after message_stop, complete argument validation, and
 the core's reply/identity/budget checks. Truncated tool JSON with max_tokens ends
-as an incomplete response and never executes. Failure or cancellation never
-retries the request automatically.
+as an incomplete response and never executes. The only automatic retry of a conversation request is for an explicit
+context overflow before streaming begins, when automatic compaction is enabled.
+Partial output, unrelated failures and cancellation do not trigger a retry.
 
 ## State and GUI events
 

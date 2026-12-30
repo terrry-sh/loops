@@ -15,6 +15,12 @@ network permissions. Python callers enable the command tools
 through `WorkspacePolicy(allow_commands=True)`. Both frontends display when
 host command execution is enabled.
 
+Use [permission rules](extensions.md#permissions-and-one-time-approvals) to
+allow, deny or request approval for particular commands or working directories.
+Use `--ask-each` for one-time approval of every tool call. Rules apply to the
+submitted command and its working directory. A process can still access other
+files with your account's permissions.
+
 ## Arguments and results
 
 `bash` accepts a nonempty `command` string and runs it using non-interactive

@@ -9,11 +9,12 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from eppect import succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.cli import main
 from vega_punk.domain import ModelReply, ToolCall, ToolResult
-from vega_punk.runtime import open_workspace, workspace_state_file
+from vega_punk.runtime import workspace_state_file
 from vega_punk.workspace import WorkspacePolicy
 from vega_punk.worktrees import Worktrees
 
@@ -103,6 +104,7 @@ class WorktreesTest(TestCase):
                 ["vega-punk", "serve", "--root", str(self.root), "--worktree", "topic"],
             ),
             patch("sys.stderr"),
+            patch("vega_punk.cli._model_config", return_value=None),
             patch("vega_punk.server.serve") as serve,
         ):
             main()
@@ -111,6 +113,69 @@ class WorktreesTest(TestCase):
         self.assertEqual(
             serve.await_args.kwargs["state_file"], workspace_state_file(path, None)
         )
+
+    def test_cli_forks_saved_conversation_into_a_worktree(self):
+        from test_session_upgrades import create, start, wait_idle
+
+        async def source():
+            async with open_workspace(
+                self.root, state_file=workspace_state_file(self.root, None)
+            ) as controller:
+                identity = await create(controller)
+                for i in range(13):
+                    await start(controller, identity, "Saved prompt " + str(i), str(i))
+                    await wait_idle(controller, identity, i + 1)
+                return identity
+
+        from fixture_model import DemoModel
+
+        self.enterContext(
+            patch("fixture_model.DemoModel", return_value=DemoModel(delay=0))
+        )
+        session_id = asyncio.run(source())
+        (self.root / "file").write_text("uncommitted")
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "vega-punk",
+                    "serve",
+                    "--root",
+                    str(self.root),
+                    "--worktree",
+                    "alternate",
+                    "--fork-session",
+                    session_id,
+                ],
+            ),
+            patch("sys.stderr"),
+            patch("vega_punk.cli._model_config", return_value=None),
+            patch("vega_punk.server.serve") as serve,
+        ):
+            main()
+        path = serve.await_args.args[0]
+        self.assertEqual((path / "file").read_text(), "original")
+
+        async def check():
+            async with open_workspace(
+                path, state_file=workspace_state_file(path, None)
+            ) as controller:
+                (fork,) = await controller.snapshots()
+                self.assertEqual(fork.forked_from.session_id, session_id)
+                self.assertNotEqual(fork.session_id, session_id)
+                first = await controller.history_page(
+                    w.SessionHistory(session_id=fork.session_id, before=2)
+                )
+                self.assertEqual(
+                    first.entry.messages[0].parts[0].text, "Saved prompt 0"
+                )
+                await start(controller, fork.session_id, "continue here", "continue")
+                self.assertEqual(
+                    (await wait_idle(controller, fork.session_id, 14)).runs[-1].status,
+                    "completed",
+                )
+
+        asyncio.run(check())
 
     def test_parallel_backends_and_undo_are_isolated(self):
         class Model:
@@ -176,6 +241,6 @@ class WorktreesTest(TestCase):
         with (
             self.trees.use("first") as left,
             self.trees.use("second") as right,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             asyncio.run(verify(left, right))

@@ -10,6 +10,7 @@ from typing import cast
 import msgspec
 from aiohttp import web
 
+from vega_punk.http_headers import protect_response
 from vega_punk.tool_config import (
     CATALOG,
     config_path,
@@ -40,13 +41,12 @@ def config_app(path: Path, token: str, stop: asyncio.Event) -> web.Application:
             if not secrets.compare_digest(auth.encode(), f"Bearer {token}".encode()):
                 raise web.HTTPUnauthorized()
         response = await handler(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        return protect_response(
+            response,
+            policy=(
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            ),
         )
-        return response
 
     async def asset(request: web.Request) -> web.Response:
         file = {

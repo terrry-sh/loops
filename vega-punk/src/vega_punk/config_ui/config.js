@@ -124,7 +124,7 @@ $("#save").onclick = async () => {
     await request("tools", "PUT", { enabled });
     saved = new Set(enabled);
     busy = false;
-    refresh("Saved. Restart Vega-punk to apply.");
+    refresh("Saved. New runs will use these tools.");
   } catch (error) {
     busy = false;
     refresh(error.message, true);

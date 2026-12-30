@@ -10,12 +10,13 @@ from unittest.mock import patch
 
 import msgspec
 from eppect import Effect, succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.controller import Controller
 from vega_punk.conversation_context import transcript_history
 from vega_punk.domain import ModelReply, ModelRequest, UserMessage
-from vega_punk.runtime import open_workspace, workspace_state_file
+from vega_punk.runtime import workspace_state_file
 from vega_punk.session_store import (
     Checkpoint,
     SavedSession,
@@ -91,7 +92,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
         model = RecordingModel()
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=model),
+            patch("fixture_model.DemoModel", return_value=model),
         ):
             root = Path(directory).resolve()
             (root / "AGENTS.md").write_text("Use the workspace's terminology.")
@@ -156,7 +157,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
     ) -> None:
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=RecordingModel()),
+            patch("fixture_model.DemoModel", return_value=RecordingModel()),
         ):
             root = Path(directory).resolve()
             async with open_workspace(root) as workspace:
@@ -166,7 +167,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
                 )
             fixture = Checkpoint(
                 identity=StoreIdentity(
-                    workspace_root=str(root), provider="demo", model="scripted-demo"
+                    workspace_root=str(root), provider="embedded", model="embedded"
                 ),
                 sessions=(
                     SavedSession(
@@ -226,7 +227,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
     async def test_failed_archive_write_retains_previous_checkpoint(self) -> None:
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=RecordingModel()),
+            patch("fixture_model.DemoModel", return_value=RecordingModel()),
         ):
             root = Path(directory)
             checkpoint = root / "sessions.sqlite3"
@@ -265,7 +266,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
     ) -> None:
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=RecordingModel()),
+            patch("fixture_model.DemoModel", return_value=RecordingModel()),
         ):
             root = Path(directory)
             instructions = root / "AGENTS.md"
@@ -283,7 +284,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
                 assert original.prompt is not None
                 self.assertEqual(
                     "".join(section.text for section in original.prompt.sections),
-                    "vega-demo-file:README.md\nWorkspace instructions from AGENTS.md:\n"
+                    "Workspace instructions from AGENTS.md:\n"
                     "Original workspace instructions.\n\nKeep local answers concise.",
                 )
 
@@ -301,7 +302,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
                 )
                 assert new.prompt is not None
                 self.assertIn(
-                    "Updated workspace instructions.", new.prompt.sections[1].text
+                    "Updated workspace instructions.", new.prompt.sections[0].text
                 )
                 archived = await controller.dispatch(rpc("run/inspect", target))
                 self.assertEqual(archived, original)
@@ -327,7 +328,7 @@ class LongSessionTest(IsolatedAsyncioTestCase):
     ) -> None:
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=RecordingModel()),
+            patch("fixture_model.DemoModel", return_value=RecordingModel()),
         ):
             root = Path(directory)
             checkpoint = root / "sessions.sqlite3"

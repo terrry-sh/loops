@@ -26,6 +26,16 @@
     {#each view.messages.filter(m => m.run_id === run.run_id) as msg (msg.message_id)}
       <div class={{message: true, user: msg.role === "user"}}>
         {#if msg.message_id.includes(":job:")}<small>Background job</small>{/if}
+        {#each msg.images as image}
+          {const preview = $derived(s.api?.image(s.selected, image.image_id))}
+          {#await preview}
+            <small>Loading image…</small>
+          {:then url}
+            <img class="attachment" src={url} alt={"Attached image, " + image.width + " × " + image.height} />
+          {:catch}
+            <small>Image unavailable</small>
+          {/await}
+        {/each}
         {#each msg.parts as part (part.part_id)}
           {#if part.type === "text"}
             {#if msg.role === "assistant"}
@@ -78,7 +88,7 @@
       </div>
     {/if}
     {#each view.steering.filter(entry => entry.run_id === run.run_id) as steer}
-      <div class="user message"><small>{steer.status === "pending" ? "Waiting for next request" : "Not delivered"}</small><div class="plain">{steer.text}</div></div>
+      <div class="user message"><small>{steer.status === "pending" ? "Waiting for next request" : "Not delivered"}</small><div class="plain">{#if steer.imageCount}{steer.imageCount} image{steer.imageCount === 1 ? "" : "s"} · {/if}{steer.text}</div></div>
     {/each}
     {#if run.error}<p class="error">{run.error}</p>{/if}
     <div class="row wrap run-actions">
@@ -87,6 +97,7 @@
       {#if !active}
         {#if s.has("changes")}<button onclick={() => s.show("Changes", run.run_id)}><FileDiff />Changes</button>{/if}
         {#if s.has("session_fork")}<button disabled={!s.ready} onclick={() => void s.create(ordinal)}><GitFork />Fork here</button>{/if}
+        {#if s.has("rollback") && run.stop_reason !== "compacted"}<button disabled={!s.ready || !!s.current?.active_run_id} onclick={() => s.branchAction = { kind: "undo", firstRun: ordinal }}>Undo from here</button>{/if}
         {#if s.has("session_export")}<button title="Export through here" onclick={() => void s.download(ordinal)}><Download />Export</button>{/if}
       {/if}
     </div>
@@ -94,6 +105,7 @@
 {/each}
 
 <style>
+  .attachment { max-width: min(100%, 22rem); max-height: 14rem; object-fit: contain; border-radius: .5rem; }
   .message-actions { margin: -0.35rem 0 0.6rem; }
   .message-actions.user-actions { justify-content: flex-end; }
   .message-actions button { font-size: 0.75rem; opacity: 0.85; }

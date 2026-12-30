@@ -8,10 +8,10 @@ from urllib.parse import urlsplit
 
 import msgspec
 from aiohttp import ClientSession, web
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.copilot import CopilotConfig, _validate_api_endpoint
-from vega_punk.runtime import open_workspace
 from vega_punk.session_store import StoreError
 
 CONTENT = "fixture from the local read tool"
@@ -160,7 +160,17 @@ class CopilotTest(IsolatedAsyncioTestCase):
         async def catalog(request: web.Request) -> web.Response:
             request_headers.append(dict(request.headers))
             return web.json_response(
-                {"data": [{"id": "fixture-model", "supported_endpoints": [route]}]}
+                {
+                    "data": [
+                        {
+                            "id": "fixture-model",
+                            "supported_endpoints": [route],
+                            "capabilities": {
+                                "limits": {"max_context_window_tokens": 131072}
+                            },
+                        }
+                    ]
+                }
             )
 
         async def inference(request: web.Request) -> web.Response:
@@ -207,6 +217,7 @@ class CopilotTest(IsolatedAsyncioTestCase):
                 async with open_workspace(
                     root, model_config=config, state_file=checkpoint
                 ) as controller:
+                    self.assertEqual(controller.context_window_tokens, 131072)
                     created = await controller.mutate(
                         w.Create(
                             server_instance_id=controller.instance_id,

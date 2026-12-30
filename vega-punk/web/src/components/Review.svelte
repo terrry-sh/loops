@@ -10,6 +10,7 @@
   let selected = $state("");
   let split = $state(false);
   let error = $state("");
+  let incomplete = $state(false);
   let loading = $state(true);
   let seq = $state(-1);
   let file = $derived(files.find(f => f.path === selected));
@@ -32,6 +33,7 @@
         ? await s.api.rpc("run/undo", { ...target, server_instance_id: s.instance, expected_seq: seq, path })
         : await s.api.rpc("run/changes", target);
       files = changes(result);
+      incomplete = (result as { incomplete?: boolean }).incomplete === true;
       if (!files.some(f => f.path === selected)) selected = files[0]?.path ?? "";
     } catch (e) {
       error = message(e);
@@ -64,7 +66,7 @@
   <span class="grow"></span>
   <button disabled={blocked || !canUndoAll} onclick={() => void load(null)}><Undo2 />Undo all</button>
 </div>
-<p class="muted">Checkpointed edits only. Shell changes are excluded.</p>
+<p class="muted">Review every path. Shell snapshots may include concurrent edits.{#if incomplete} Capture was incomplete. Check the workspace for other changes.{/if}</p>
 {#if loading}<p>Loading changes…</p>
 {:else if error || seq !== s.current?.seq}
   <p role="alert">{error || "This run’s session has changed."}</p>

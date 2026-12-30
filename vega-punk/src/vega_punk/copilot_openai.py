@@ -1,13 +1,14 @@
-"""Copilot's Chat Completions and Responses wire formats."""
+"""Shared Chat Completions and Responses streaming adapters."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Never
+from uuid import uuid4
 
 import msgspec
 from aiohttp import ClientSession
 from eppect import Effect, fail, succeed
 
-from vega_punk.anthropic import MAX_BODY, Count, _object
+from vega_punk.anthropic import Count, _object, request_limit
 from vega_punk.domain import (
     AssistantMessage,
     ModelError,
@@ -21,6 +22,7 @@ from vega_punk.domain import (
 )
 from vega_punk.effects import Gen, fn
 from vega_punk.model_stream import ReplyAssembler, stream_reply
+from vega_punk.providers import EndpointConfig
 from vega_punk.services import TextSink
 from vega_punk.wire import validate_json
 
@@ -41,13 +43,31 @@ def _function(tool: ToolDefinition) -> dict[str, object]:
     }
 
 
-def _chat_payload(config: CopilotConfig, request: ModelRequest) -> dict[str, object]:
+def _user_message(entry: UserMessage, *, responses: bool) -> dict[str, object]:
+    if not entry.images:
+        return {"role": "user", "content": entry.content}
+    parts: list[dict[str, object]] = []
+    for image in entry.images:
+        if responses:
+            parts.append({"type": "input_image", "image_url": image.url})
+        else:
+            parts.append({"type": "image_url", "image_url": {"url": image.url}})
+    if entry.content:
+        parts.append(
+            {"type": "input_text" if responses else "text", "text": entry.content}
+        )
+    return {"role": "user", "content": parts}
+
+
+def _chat_payload(
+    config: CopilotConfig | EndpointConfig, request: ModelRequest
+) -> dict[str, object]:
     messages: list[dict[str, object]] = []
     if request.instructions:
         messages.append({"role": "system", "content": request.instructions})
     for entry in request.messages:
         if isinstance(entry, UserMessage):
-            messages.append({"role": "user", "content": entry.content})
+            messages.append(_user_message(entry, responses=False))
         elif isinstance(entry, AssistantMessage):
             assistant: dict[str, object] = {
                 "role": "assistant",
@@ -57,6 +77,17 @@ def _chat_payload(config: CopilotConfig, request: ModelRequest) -> dict[str, obj
                 assistant["tool_calls"] = [
                     {
                         "id": call.call_id,
+                        **(
+                            {
+                                "extra_content": {
+                                    "google": {
+                                        "thought_signature": call.thought_signature
+                                    }
+                                }
+                            }
+                            if call.thought_signature
+                            else {}
+                        ),
                         "type": "function",
                         "function": {
                             "name": call.name,
@@ -65,6 +96,9 @@ def _chat_payload(config: CopilotConfig, request: ModelRequest) -> dict[str, obj
                     }
                     for call in entry.tool_calls
                 ]
+                details = entry.tool_calls[0].reasoning_details
+                if details:
+                    assistant["reasoning_details"] = msgspec.Raw(details)
             messages.append(assistant)
         else:
             messages.append(
@@ -74,16 +108,27 @@ def _chat_payload(config: CopilotConfig, request: ModelRequest) -> dict[str, obj
                     "content": _tool_output(entry.content, entry.is_error),
                 }
             )
-    return {
+    provider = config.provider if isinstance(config, EndpointConfig) else "copilot"
+    payload: dict[str, object] = {
         "model": config.model,
         "messages": messages,
         "tools": [
             {"type": "function", "function": _function(tool)} for tool in request.tools
         ],
-        "max_tokens": config.max_tokens,
+        (
+            "max_completion_tokens" if provider == "openai" else "max_tokens"
+        ): config.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if not request.tools and isinstance(config, EndpointConfig):
+        payload.pop("tools")
+    if config.reasoning != "default":
+        if provider == "openrouter":
+            payload["reasoning"] = {"effort": config.reasoning}
+        else:
+            payload["reasoning_effort"] = config.reasoning
+    return payload
 
 
 def _tool_output(content: str, is_error: bool) -> str:
@@ -91,12 +136,12 @@ def _tool_output(content: str, is_error: bool) -> str:
 
 
 def _responses_payload(
-    config: CopilotConfig, request: ModelRequest
+    config: CopilotConfig | EndpointConfig, request: ModelRequest
 ) -> dict[str, object]:
     messages: list[dict[str, object]] = []
     for entry in request.messages:
         if isinstance(entry, UserMessage):
-            messages.append({"role": "user", "content": entry.content})
+            messages.append(_user_message(entry, responses=True))
         elif isinstance(entry, AssistantMessage):
             if entry.content:
                 messages.append({"role": "assistant", "content": entry.content})
@@ -125,6 +170,8 @@ def _responses_payload(
         "store": False,
         "stream": True,
     }
+    if config.reasoning != "default":
+        payload["reasoning"] = {"effort": config.reasoning}
     if request.instructions:
         payload["instructions"] = request.instructions
     return payload
@@ -145,16 +192,26 @@ class _FunctionDelta(msgspec.Struct, frozen=True):
     arguments: str | None = None
 
 
+class _Google(msgspec.Struct, frozen=True):
+    thought_signature: str | None = None
+
+
+class _Extra(msgspec.Struct, frozen=True):
+    google: _Google | None = None
+
+
 class _CallDelta(msgspec.Struct, frozen=True):
     index: Count
     id: str | None = None
     type: Literal["function"] | None = None
     function: _FunctionDelta | None = None
+    extra_content: _Extra | None = None
 
 
 class _ChatDelta(msgspec.Struct, frozen=True):
     content: str | None = None
     tool_calls: tuple[_CallDelta, ...] | None = None
+    reasoning_details: tuple[msgspec.Raw, ...] | None = None
 
 
 class _Choice(msgspec.Struct, frozen=True):
@@ -174,8 +231,11 @@ class _PendingCall:
     id: str | None = None
     name: str | None = None
     arguments: list[str] = field(default_factory=list)
+    signature: str | None = None
 
     def accept(self, delta: _CallDelta) -> None:
+        if delta.extra_content and delta.extra_content.google:
+            self.signature = delta.extra_content.google.thought_signature
         if delta.id:
             if self.id is not None and self.id != delta.id:
                 raise ValueError("Conflicting tool call IDs")
@@ -191,11 +251,18 @@ class _PendingCall:
     def finish(self) -> ToolCall:
         if not self.id or not self.name:
             raise ValueError("Missing tool call information")
-        return ToolCall(self.id, self.name, _arguments("".join(self.arguments)))
+        return ToolCall(
+            self.id,
+            self.name,
+            _arguments("".join(self.arguments)),
+            thought_signature=self.signature,
+        )
 
 
 @dataclass
 class _ChatAssembler:
+    provider: str = "copilot"
+    details: list[msgspec.Raw] = field(default_factory=list)
     done: bool = False
     stop_reason: str | None = None
     text: list[str] = field(default_factory=list)
@@ -228,6 +295,8 @@ class _ChatAssembler:
             raise ValueError("Choice after the finish reason")
         choice = event.choices[0]
         self.stop_reason = choice.finish_reason
+        if self.provider == "openrouter" and choice.delta.reasoning_details:
+            self.details.extend(choice.delta.reasoning_details)
         for delta in choice.delta.tool_calls or ():
             if delta.index >= 64:
                 raise ValueError("Too many tool calls in one reply")
@@ -240,11 +309,22 @@ class _ChatAssembler:
     def finish(self) -> ModelReply:
         if self.stop_reason == "length":
             return ModelReply(finish_reason="length", usage=self.usage)
+        if self.provider in ("gemini", "ollama"):
+            if self.calls and self.stop_reason == "stop":
+                self.stop_reason = "tool_calls"
+            for call in self.calls.values():
+                if not call.id:
+                    call.id = "call_" + uuid4().hex
         if self.stop_reason not in ("stop", "tool_calls") or bool(self.calls) != (
             self.stop_reason == "tool_calls"
         ):
             raise ValueError("Unexpected Chat Completions finish reason")
         calls = tuple(self.calls[index].finish() for index in sorted(self.calls))
+        if self.details and calls:
+            calls = (
+                replace(calls[0], reasoning_details=msgspec.json.encode(self.details)),
+                *calls[1:],
+            )
         return _reply("".join(self.text), calls, self.usage)
 
 
@@ -387,9 +467,10 @@ def _reply(text: str, calls: tuple[ToolCall, ...], usage: ModelUsage) -> ModelRe
 @dataclass(frozen=True, slots=True)
 class CopilotOpenAIModel:
     session: ClientSession = field(repr=False)
-    config: CopilotConfig
+    config: CopilotConfig | EndpointConfig
     endpoint: str
     route: Literal["/chat/completions", "/responses"]
+    context_window: int | None = None
 
     @property
     def request_format(self) -> ModelFormat:
@@ -402,6 +483,11 @@ class CopilotOpenAIModel:
     def stream(
         self, request: ModelRequest, on_text: TextSink
     ) -> Gen[ModelReply, ModelError]:
+        provider = (
+            self.config.provider
+            if isinstance(self.config, EndpointConfig)
+            else "Copilot"
+        )
         assembler: ReplyAssembler
         try:
             if not request.messages:
@@ -411,12 +497,14 @@ class CopilotOpenAIModel:
                 assembler = _ResponsesAssembler()
             else:
                 body = _chat_payload(self.config, request)
-                assembler = _ChatAssembler()
+                assembler = _ChatAssembler(provider=provider.lower())
             payload = msgspec.json.encode(body)
-            if len(payload) > MAX_BODY:
-                raise ValueError("Model request exceeds 2 MiB")
+            if len(payload) > request_limit(request):
+                raise ValueError("Model request exceeds size limit")
         except ValueError, UnicodeError, RecursionError, msgspec.DecodeError:
-            return (yield from fail(ModelError("Invalid or oversized Copilot request")))
+            return (
+                yield from fail(ModelError(f"Invalid or oversized {provider} request"))
+            )
         return (
             yield from stream_reply(
                 self.session,
@@ -424,7 +512,7 @@ class CopilotOpenAIModel:
                 payload,
                 self.config.inference_headers(request),
                 self.config.timeout_seconds,
-                "Copilot",
+                provider,
                 assembler,
                 on_text,
             )

@@ -22,8 +22,9 @@ This is a backend-owned capability for the configured workspace and all its
 sessions. The browser and model cannot enable it through a task or RPC option.
 Initialization advertises `file_edits` separately from the host command policy.
 The terminal and web app display the active policy. The existing
-loopback listener and bearer token still apply. There is no per-edit approval
-flow in this slice; approvals remains false.
+loopback listener and bearer token still apply. Use [permission rules](extensions.md#permissions-and-one-time-approvals)
+to request approval for specific paths or edits. A patch must pass the
+policy for every target before Vega applies it.
 
 ## Tool behavior
 
@@ -99,8 +100,8 @@ cancellation. This initial implementation requires POSIX filesystem APIs.
 ## Run checkpoints
 
 When edits are enabled, the controller checkpoints each file changed by
-`edit`, `write`, `patch`, `edit_file` or `create_file`. The first original
-and the last written version belong to the source session and run. Overlapping
+`edit`, `write`, `patch`, `edit_file` or `create_file`. With commands enabled, Bash and
+`run_command` also contribute checkpoints. The first original and the last written version belong to the source session and run. Overlapping
 edits from another writer invalidate automatic restore. The journal stores
 full plaintext file contents and ordinary permission bits in the session
 database, or in memory for ephemeral sessions. Keep the database and backups
@@ -120,5 +121,31 @@ permissions, and rechecks each path at commit. Like patch, each file commits
 individually. A late error may leave earlier restores in place. SQLite and the
 filesystem cannot commit atomically together. Inspect the workspace after
 a crash or storage failure. Undo does not restore ownership, extended metadata,
-directories, command side effects, or Git state. Review shell changes separately
-with Git or the optional run-time diff tool.
+directories, processes, database transactions, external services or Git state.
+
+### Shell snapshots
+
+Vega-punk takes a snapshot immediately before launching each command and after
+process cleanup. This includes managed Bash jobs, unsuccessful exits, timeouts
+and cancellation. Wait for jobs to finish before reviewing the run. If the
+backend crashes before recording the final snapshot, inspect the workspace
+manually.
+
+Git lists tracked and non-ignored untracked files below the workspace root.
+Outside a repository, Vega-punk uses Git with an empty index to discover files.
+A separate temporary Git index and object database cache eligible contents.
+Capture creates no commits and leaves the repository index and branches alone.
+The temporary store may contain sensitive files and is removed on normal
+shutdown. Changed UTF-8 text and permission bits enter the same SQLite journal
+as dedicated edits. Later modifications block restore. A rename generally
+appears as one deletion and one creation.
+
+Capture is best effort. It requires Git and considers up to 20,000 paths and
+256 MiB per snapshot. It skips files over 2 MiB, symlinks, special files,
+Git metadata and the active session database. Binary changes are excluded
+from the journal. A warning in Changes or the rollback preview indicates
+incomplete capture. A shell command can still run when capture fails.
+
+Changes by other programs during a command can be attributed to that command.
+Review the paths and diffs, especially for long-running servers. Use separate
+worktrees to isolate tasks. Unlisted files stay in place.

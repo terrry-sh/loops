@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import msgspec
 from eppect import Effect, from_awaitable
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.controller import Controller
@@ -21,7 +22,6 @@ from vega_punk.domain import (
 )
 from vega_punk.durable_controller import DurableController
 from vega_punk.read_file import ReadFile, _ReadArguments
-from vega_punk.runtime import open_workspace
 from vega_punk.services import AgentEvent, RunFinished
 
 
@@ -106,7 +106,7 @@ class SteeringTest(IsolatedAsyncioTestCase):
                 (root / f"{index}.txt").write_text(f"tool result {index}")
             checkpoint = root / "sessions.json"
             with (
-                patch("vega_punk.runtime.DemoModel", return_value=model),
+                patch("fixture_model.DemoModel", return_value=model),
                 patch.object(ReadFile, "_read_owned", hold_first_read),
             ):
                 async with open_workspace(root, state_file=checkpoint) as controller:
@@ -252,7 +252,7 @@ class SteeringTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=model),
+            patch("fixture_model.DemoModel", return_value=model),
             patch.object(DurableController, "_event", hold_final_event),
         ):
             root = Path(directory)
@@ -293,7 +293,7 @@ class SteeringTest(IsolatedAsyncioTestCase):
         model = PausedModel()
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=model),
+            patch("fixture_model.DemoModel", return_value=model),
         ):
             async with open_workspace(Path(directory)) as controller:
                 session_id, run_id = await start(controller)
@@ -319,7 +319,7 @@ class SteeringTest(IsolatedAsyncioTestCase):
         model = PausedModel()
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=model),
+            patch("fixture_model.DemoModel", return_value=model),
         ):
             root = Path(directory)
             checkpoint = root / "sessions.json"

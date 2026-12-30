@@ -3,6 +3,8 @@
   import { Activity, ArrowRight, ChevronRight, CirclePlus, Command, FileDiff, Folder, GitFork, History, KeyRound, LockKeyhole, MessageSquare, Monitor, Moon, PanelLeft, Plus, RefreshCw, Search, SquarePen, Sun, Trash2, X } from "@lucide/svelte";
   import { session as s, stored } from "./state/session.svelte";
   import type { Snapshot } from "./client/protocol";
+  import CommandPalette from "./components/CommandPalette.svelte";
+  import BranchActions from "./components/BranchActions.svelte";
   import Composer from "./components/Composer.svelte";
   import Transcript from "./components/Transcript.svelte";
   import Panel from "./components/Panel.svelte";
@@ -12,27 +14,37 @@
   let mobile = $state(window.innerWidth < 780);
   let sidebar = $state(window.innerWidth >= 780);
   let query = $state("");
-  let search = $state("");
-  let palette: HTMLDialogElement;
+  let palette: CommandPalette;
   let confirmation: HTMLDialogElement;
   let target = $state.raw<Snapshot>();
   let options = $state<HTMLDetailsElement>();
   let tabs = $state<HTMLElement>();
   let scroll = $state<HTMLElement>();
   let sticky = $state(true);
-  let index = $state(0);
   let available = $derived([...s.sessions].reverse());
   let selectedRow = $derived(s.sessions.find(row => row.session_id === s.selected));
   let parent = $derived(s.sessions.find(row => row.session_id === selectedRow?.parent_id));
   let children = $derived(s.sessions.filter(row => row.parent_id === s.selected));
   let commands = $derived([
+    ...(s.has("extensions") ? [{title: "Reload configuration", run: () => void s.reloadConfig()}] : []),
+    ...(s.current ? [
+      ...s.commands.map(c => ({title: c.slash + "   " + c.description, run: () => {
+        if (s.draft) {
+          s.draft.prompt = c.slash + " " + s.draft.prompt;
+          document.querySelector<HTMLTextAreaElement>("#prompt")?.focus();
+        }
+      }})),
+      { title: "Conversation tree", run: () => s.branchAction = { kind: "tree" } },
+      { title: "Undo last turn", run: () => s.branchAction = { kind: "undo" } },
+      { title: "Redo last turn", run: () => s.branchAction = { kind: "redo" } },
+    ] : []),
     { title: "New session", run: () => create() },
     { title: "Toggle sidebar", run: () => sidebar = !sidebar },
     { title: "Switch theme", run: toggleTheme },
     ...(s.current ? [{ title: "Run activity", run: () => s.show("Activity") }] : []),
     ...(s.current?.archived_runs ? [{ title: "Archived history", run: () => s.show("History") }] : []),
     ...available.map(row => ({ title: row.title, run: () => select(row.session_id) })),
-  ].filter(c => matches(c.title, search)));
+  ]);
   function matches(title: string, value: string) {
     return title.toLocaleLowerCase().includes(value.trim().toLocaleLowerCase());
   }
@@ -48,16 +60,7 @@
     query = "";
     await s.create();
   }
-  function openPalette() {
-    search = "";
-    index = 0;
-    palette.showModal();
-  }
-  function execute(i: number) {
-    if (!s.ready || !commands[i]) return;
-    palette.close();
-    commands[i].run();
-  }
+  function openPalette() { void s.reloadConfig(false); palette.open(); }
   function keys(e: KeyboardEvent) {
     if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey) && s.api && !document.querySelector("dialog[open]")) {
       e.preventDefault();
@@ -175,6 +178,7 @@
             <details class="options" bind:this={options}>
               <summary aria-label="Session menu" title="Session menu">•••</summary>
               <div class="menu">
+                <button onclick={() => { options!.open = false; s.branchAction = { kind: "tree" }; }}><GitFork />Conversation tree</button>
                 {#if parent}<button onclick={() => { options!.open = false; select(parent!.session_id); }}><GitFork />Parent session</button>{/if}
                 {#each children as child (child.session_id)}
                   <button title={child.title} onclick={() => { options!.open = false; select(child.session_id); }}><GitFork /><span class="clip">{child.title}</span></button>
@@ -234,22 +238,8 @@
   </div>
 {/if}
 
-<dialog aria-label="Command palette" bind:this={palette}>
-  <div class="field"><Search /><input placeholder="Find a command or session…" aria-label="Find a command or session" bind:value={search}
-    oninput={() => index = 0} onkeydown={e => {
-      if (e.key === "Enter") execute(index);
-      if (commands.length && ["ArrowUp","ArrowDown"].includes(e.key)) {
-        e.preventDefault();
-        index = (index + commands.length + (e.key === "ArrowDown" ? 1 : -1)) % commands.length;
-        void tick().then(() => palette.querySelector(".chosen")?.scrollIntoView({ block: "nearest" }));
-      }
-    }} /><button aria-label="Close palette" onclick={() => palette.close()}><X /></button></div>
-  <div class="choices">
-    {#each commands as c, i}
-      <button class={{chosen: i === index}} disabled={!s.ready} onclick={() => execute(i)}><ChevronRight /><span class="clip">{c.title}</span></button>
-    {:else}<p>No matches</p>{/each}
-  </div>
-</dialog>
+{#if s.branchAction && s.current}<BranchActions action={s.branchAction} />{/if}
+<CommandPalette bind:this={palette} items={commands} ready={s.ready} />
 <dialog aria-label="Delete session" bind:this={confirmation}>
   <h2>Delete “{target?.title}”?</h2>
   <p>This permanently removes the conversation, runs and tool results. Workspace files stay unchanged.</p>

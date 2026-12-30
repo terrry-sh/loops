@@ -18,9 +18,7 @@ uv run --locked --package vega-punk vega-punk serve \
 
 Enable `question` in [`vega-punk config`](../README.md#configure-tools)
 before launching the server to use interactive questions.
-The default scripted provider can exercise the whole question flow without
-model credentials. For coding tasks, start Vega with a configured live provider
-such as `--provider anthropic --model YOUR_MODEL_ID`.
+Choose a [model](../README.md#choose-a-model) that supports tool calls.
 
 On the host, configure [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve)
 for the companion port. This example uses HTTPS port 8443 so port 443 can be
@@ -102,11 +100,8 @@ bundle ID. Tailscale Serve and first-time Bluetooth pairing use the setup above.
 
 ## 4. Answer a question
 
-1. In the Vega desktop web UI, create or open an idle session and click
-   **Try a watch question**. The default scripted provider asks which to review
-   first: **README** or **Tests**. No files are read or changed in this demo.
-   With a live model, ask it to use the question tool with two short choices
-   before it edits anything.
+1. In the Vega desktop web UI, open an idle session and ask the model to
+   use the question tool with two short choices before editing anything.
 2. Open that session on the iPhone and tap **Share this run with Garmin**.
    The share lasts one hour or until stopped, and is stored only for the
    lifetime of the iPhone app process. The next run needs its own share.

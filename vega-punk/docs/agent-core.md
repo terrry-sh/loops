@@ -1,11 +1,11 @@
 # Headless agent core
 
-The first implementation executes a single text/tool run through
+The agent executes a single text, image and tool run through
 `run_agent(RunRequest(...))`. It returns a lazy
 `Effect[RunResult, RunError, AgentRequirements]`; the caller supplies Model, Tools,
 and Events services through Eppect Layer/ManagedRuntime.
 
-The [local demo](local-web.md) exercises the same model/tool path without provider credentials.
+The [local web frontend](local-web.md) uses the same model and tool path.
 
 ## Responsibilities
 
@@ -13,7 +13,13 @@ The [local demo](local-web.md) exercises the same model/tool path without provid
 | --- | --- |
 | `vega_punk.domain` | Frozen request/reply/message/result records and expected errors. |
 | `vega_punk.services` | Typed Model, Tools, and Events services; internal lifecycle records. |
-| `vega_punk.agent` | Request budget, response validation, ordered tool batches, continuation. |
+| `vega_punk.agent` | Prepare model inputs, count requests, handle overflow, validate responses and run ordered tool batches. |
+| `vega_punk.semantic_compaction` | Select history, summarize text or signed message groups, and track file references. |
+| `vega_punk.summary_jobs` | Generate idle summaries and branch handoffs outside controller transactions. |
+| `vega_punk.run_projection` | Convert message and tool events into immutable snapshot updates and event data. |
+| `vega_punk.session_transfer` | Select archive entries, fork boundaries, reusable checkpoints and rewind targets. |
+| `vega_punk.controller` | Admit work, apply snapshot changes, publish events and coordinate file restoration. |
+| `vega_punk.durable_controller` | Serialize state changes and publish them after the session store commits. |
 | `vega_punk.tools` | Explicit registry; expected tool failures become correlated results. |
 | `vega_punk.read_file` | Small bounded UTF-8 file tool with an explicit workspace root. |
 
@@ -35,18 +41,20 @@ model request. A separate per-reply tool count bounds batch size. An explicit
 
 ## Runtime and failure behavior
 
-Use one asyncio-compatible loop per process. Vega-punk's synchronous entry point uses
-Eppect's `run_value_sync`, which owns a standard asyncio loop. Embedded callers
-can await ManagedRuntime on their existing loop. All loop steps compose Effects
-in the same managed request; there is no separate task root per model/tool step.
+The CLI starts each frontend with `asyncio.run`. A requested worktree fork
+finishes before the frontend starts. Inside the workspace, one Eppect
+`ManagedRuntime` owns the agent services and runs. Embedded callers can open
+a workspace on their existing loop. Each turn composes all model and tool
+steps in a single managed request.
 The model/tool loop uses `@fn` and `yield from` with an iterative state transition,
 including long scripted runs.
 
 Expected model failures and request/reply errors remain in the typed error
 channel. Expected tool errors become observations so the model can recover.
 Defects and interruption preserve their Eppect Cause instead of becoming tool
-error strings. There are no automatic retries or automatic replay of partial
-tool batches.
+error strings. A live run with automatic compaction can recover once from a typed
+context overflow before any output. Recovery preserves completed tool results
+and never replays partial tool batches.
 
 Events are internal Python records delivered to a trusted, awaited sink.
 `RunFinished` carries the full Eppect Exit after nested request/tool finalizers
@@ -55,7 +63,8 @@ An unfinished tool emits no fabricated `ToolFinished` observation. The sink shou
 finish promptly: it participates in backpressure and terminal delivery runs during
 cleanup. A sink defect fails the run; terminal delivery is not guaranteed when
 the sink itself is broken. These are not GUI wire messages or durable events.
-A future session coordinator must decouple network viewers from this sink.
+The controller publishes updates to bounded subscriber queues so a slow
+network viewer cannot stall the agent.
 
 `read_file` accepts only `{"path": "relative/path"}`, rejects extra/duplicate
 fields, and reads at most 65,537 bytes by default to enforce a 65,536-byte limit.
@@ -73,12 +82,28 @@ The [Anthropic adapter](anthropic.md) adds complete and streamed text/client-too
 See [streaming semantics](streaming.md) for partial-message behavior.
 The [workspace edit tools](workspace-edits.md) add exact edits and new-file creation
 behind an explicit server policy. [Command execution](commands.md) provides
-Bash and argv tools with bounded output and joined process cleanup. There is no
-per-action approval policy or lossless provider continuation representation yet.
+Bash and argv tools with bounded output and joined process cleanup. The
+[workspace policy](extensions.md) checks tool calls against path and command
+rules and can require one-time approvals. Lossless provider continuation
+remains future work.
 The core depends on Eppect. `vega-punk serve` hosts the built web controller,
 and the Python package includes `py.typed` for type checkers. Future adapters with reasoning or server tools must introduce required continuation
 data explicitly rather than pretending these minimal text records are lossless.
 
+
+## Request preparation and recovery
+
+Manual compaction finishes without starting a normal model turn. During a turn,
+request preparation projects the retained history and charges any summary calls
+before the next inference. The inspector records each attempted request in order.
+A context rejection before output can reuse the pending assistant message and its
+steering inputs once. Completed tool batches stay in the run history.
+
+Both compaction paths share the rate limiter, request counter and usage accounting.
+Text summaries split the serialized transcript to fit the available input budget.
+Native summaries split only between complete message and tool-result groups and
+carry the signed response into the next request unchanged. The history loader maps
+the checkpoint boundary back to a run ordinal for persistence and future forks.
 
 ## Eppect composition
 

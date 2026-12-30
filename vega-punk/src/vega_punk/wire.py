@@ -2,11 +2,13 @@
 
 import json
 import math
+from functools import cached_property
 from typing import Annotated, Literal, cast
 
 import msgspec
 
-from vega_punk.domain import ModelFormat, Provider
+from vega_punk.domain import Effort, LiveProvider, ModelFormat, Provider
+from vega_punk.images import PromptImage
 
 type Id = Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
 type Seq = Annotated[int, msgspec.Meta(ge=0, le=9007199254740991)]
@@ -70,6 +72,44 @@ class ForkSession(Record, frozen=True, kw_only=True):
     before_message: bool = False
 
 
+class Rollback(Record, frozen=True, kw_only=True):
+    session_id: Id
+    server_instance_id: Id
+    expected_seq: Seq
+    first_run: Seq | None = None
+    redo: bool = False
+    confirm: bool = False
+
+
+class RollbackResult(Record, frozen=True, kw_only=True):
+    session_id: Id
+    prompt: str
+    files: tuple[ChangeView, ...]
+    incomplete: bool = False
+    applied: bool
+
+
+class Rename(Record, frozen=True, kw_only=True):
+    server_instance_id: Id
+    mutation_id: Id
+    session_id: Id
+    expected_seq: Seq
+    title: str
+
+
+class BranchSummary(Record, frozen=True, kw_only=True):
+    session_id: Id
+    target_id: Id
+    focus: str = ""
+
+
+class Handoff(Record, frozen=True, kw_only=True):
+    text: str
+    requests: int
+    input_tokens: int
+    output_tokens: int
+
+
 class ExportSession(Record, frozen=True, kw_only=True):
     session_id: Id
     through: Annotated[int, msgspec.Meta(ge=1, le=9007199254740991)] | None = None
@@ -109,6 +149,7 @@ class ChangeView(Record, frozen=True, kw_only=True):
 
 class Review(Record, frozen=True, kw_only=True):
     files: tuple[ChangeView, ...]
+    incomplete: bool = False
 
 
 class InspectRun(Record, frozen=True, kw_only=True):
@@ -125,10 +166,25 @@ class TextInput(Record, frozen=True, kw_only=True, tag="text", tag_field="type")
     text: Prompt
 
 
-class DemoOptions(Record, frozen=True, kw_only=True):
-    read_path: Annotated[str, msgspec.Meta(min_length=1, max_length=256)] = "README.md"
-    instructions: Annotated[str, msgspec.Meta(max_length=2000)] = ""
-    ask_question: bool = False
+class ImageInput(
+    Record, frozen=True, kw_only=True, tag="image", tag_field="type", dict=True
+):
+    media_type: str
+    data: bytes
+
+    @cached_property
+    def image(self) -> PromptImage:
+        return PromptImage.from_bytes(self.data, self.media_type)
+
+
+type Input = TextInput | ImageInput
+
+
+class ImageRef(Record, frozen=True, kw_only=True):
+    image_id: Id
+    media_type: Literal["image/png", "image/jpeg"]
+    width: int
+    height: int
 
 
 class RunOptions(Record, frozen=True, kw_only=True):
@@ -136,9 +192,24 @@ class RunOptions(Record, frozen=True, kw_only=True):
     instructions: Annotated[str, msgspec.Meta(max_length=2000)] = ""
 
 
-class Extensions(Record, frozen=True, kw_only=True):
-    demo: DemoOptions | None = msgspec.field(default=None, name="vega.demo")
+class Extensions(Record, frozen=True, kw_only=True, omit_defaults=True):
+    # Earlier live sessions persisted this null field in queued follow-ups.
+    legacy: None = msgspec.field(default=None, name="vega.demo")
     run: RunOptions = msgspec.field(default_factory=RunOptions, name="vega.run")
+
+
+class Selection(Record, frozen=True, kw_only=True):
+    provider: LiveProvider
+    model: Annotated[str, msgspec.Meta(max_length=512)]
+    reasoning: Effort = "default"
+
+
+class SelectModel(Record, frozen=True, kw_only=True):
+    server_instance_id: Id
+    mutation_id: Id
+    session_id: Id
+    expected_seq: Seq
+    selection: Selection
 
 
 class Start(Record, frozen=True, kw_only=True):
@@ -146,7 +217,7 @@ class Start(Record, frozen=True, kw_only=True):
     mutation_id: Id
     session_id: Id
     expected_seq: Seq
-    input: tuple[TextInput, ...]
+    input: tuple[Input, ...]
     extensions: Extensions = msgspec.field(default_factory=Extensions)
 
 
@@ -155,7 +226,7 @@ class Steer(Record, frozen=True, kw_only=True):
     mutation_id: Id
     session_id: Id
     run_id: Id
-    input: tuple[TextInput, ...]
+    input: tuple[Input, ...]
 
 
 class UpdateFollowUps(Record, frozen=True, kw_only=True):
@@ -165,7 +236,7 @@ class UpdateFollowUps(Record, frozen=True, kw_only=True):
     action: Literal["add", "remove", "resume"]
     run_id: Id | None = None
     follow_up_id: Id | None = None
-    input: tuple[TextInput, ...] = ()
+    input: tuple[Input, ...] = ()
     extensions: Extensions = msgspec.field(default_factory=Extensions)
 
 
@@ -176,6 +247,7 @@ class AnswerQuestion(Record, frozen=True, kw_only=True):
     run_id: Id
     question_id: Id
     answer: Prompt
+    approval: bool = False
 
 
 class Cancel(Record, frozen=True, kw_only=True):
@@ -229,6 +301,7 @@ class MessageView(Record, frozen=True, kw_only=True):
     role: Literal["user", "assistant"]
     status: Literal["streaming", "complete", "interrupted", "failed"] = "complete"
     parts: tuple[TextPart | ToolPart, ...]
+    images: tuple[ImageRef, ...] = ()
 
 
 class TextOutput(Record, frozen=True, kw_only=True):
@@ -252,10 +325,12 @@ class SteeringView(Record, frozen=True, kw_only=True):
     message_id: str
     run_id: str
     text: str
+    images: tuple[ImageRef, ...] = ()
     status: Literal["pending", "undelivered"] = "pending"
 
 
 class QuestionView(Record, frozen=True, kw_only=True):
+    approval: bool = False
     question_id: Id
     run_id: Id
     tool_call_id: str
@@ -266,6 +341,7 @@ class QuestionView(Record, frozen=True, kw_only=True):
 class FollowUp(Record, frozen=True, kw_only=True):
     follow_up_id: Id
     text: Prompt
+    images: tuple[ImageRef, ...] = ()
     extensions: Extensions
 
 
@@ -277,9 +353,14 @@ class ForkOrigin(Record, frozen=True, kw_only=True):
     run_id: Id
     ordinal: Seq
     message_id: Id | None = None
+    before_message: bool = False
+    rewind: bool = False
+    rewind_head: Id | None = None
 
 
 class Snapshot(Record, frozen=True, kw_only=True):
+    selection: Selection | None = None
+    selection_endpoint: str | None = None
     session_id: str
     workspace_id: str
     seq: int
@@ -311,11 +392,12 @@ class HistoryPage(Record, frozen=True, kw_only=True):
 
 
 class InstructionSection(Record, frozen=True, kw_only=True):
-    source: Literal["workspace", "task", "demo"]
+    source: Literal["workspace", "task"]
     text: str
 
 
 class RecordedPrompt(Record, frozen=True, kw_only=True):
+    reasoning: Effort = "default"
     provider: Provider
     model: str
     sections: tuple[InstructionSection, ...]
@@ -414,7 +496,7 @@ class Capabilities(Record, frozen=True, kw_only=True):
 
 
 class Limits(Record, frozen=True, kw_only=True):
-    request_bytes: int = 65536
+    request_bytes: int = 12 * 1024 * 1024
     snapshot_bytes: int = 524288
     sse_record_bytes: int = 1048576
     subscriber_events: int = 32
@@ -428,13 +510,15 @@ class Limits(Record, frozen=True, kw_only=True):
 
 
 class Initialized(Record, frozen=True, kw_only=True):
+    reasoning: Effort = "default"
+    providers: tuple[LiveProvider, ...] = ()
     protocol_version: int = 1
     server_instance_id: str
     capabilities: Capabilities
     limits: Limits
     workspaces: tuple[Workspace, ...]
-    model: str = "scripted-demo"
-    provider: Provider = "demo"
+    model: str = "embedded"
+    provider: Provider = "embedded"
     execution_policy: Literal["read_only", "workspace_edits", "host_commands"] = (
         "read_only"
     )
@@ -448,7 +532,6 @@ class Initialized(Record, frozen=True, kw_only=True):
         "vega.run_steer",
         "vega.session_history",
         "vega.run_inspection",
-        "vega.demo",
     )
 
 
@@ -515,8 +598,22 @@ class Closed(Record, frozen=True, kw_only=True):
     closed: bool = True
 
 
+class CommandInfo(Record, frozen=True, kw_only=True):
+    slash: str
+    description: str
+
+
+class Catalog(Record, frozen=True, kw_only=True):
+    file_edits: bool
+    host_commands: bool
+    commands: tuple[CommandInfo, ...]
+    tools: tuple[str, ...]
+    warning: str = ""
+
+
 type RpcResult = (
-    Initialized
+    Catalog
+    | Initialized
     | Created
     | Deleted
     | Listed
@@ -524,6 +621,8 @@ type RpcResult = (
     | HistoryPage
     | RunInspection
     | Review
+    | Handoff
+    | RollbackResult
     | Attached
     | Accepted
     | Steered
@@ -566,6 +665,7 @@ class EventData(Record, frozen=True, kw_only=True, omit_defaults=True):
 
 
 type EventType = Literal[
+    "session/updated",
     "run/started",
     "run/updated",
     "message/started",

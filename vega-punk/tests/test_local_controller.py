@@ -4,8 +4,9 @@ from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from fixture_model import open_workspace
+
 from vega_punk import wire as w
-from vega_punk.runtime import open_workspace
 from vega_punk.session_store import SessionStore, StoreError
 
 

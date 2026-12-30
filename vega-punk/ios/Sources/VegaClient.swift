@@ -77,6 +77,10 @@ enum VegaError: LocalizedError {
     case rejected(String?, String)
     case invalidResponse
 
+    static func invalidatesQuestion(_ kind: String?) -> Bool {
+        ["conflict", "not_found", "instance_changed"].contains(kind ?? "")
+    }
+
     var errorDescription: String? {
         switch self {
         case .connection(let message), .rejected(_, let message): message

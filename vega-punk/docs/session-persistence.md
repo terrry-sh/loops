@@ -3,7 +3,7 @@
 The terminal and web commands save sessions in SQLite by default. Vega-punk
 uses `XDG_STATE_HOME/vega-punk/sessions` when `XDG_STATE_HOME` is an absolute
 path, and `~/.local/state/vega-punk/sessions` otherwise. Each database is keyed
-by the canonical workspace path, provider, and Copilot account host if applicable.
+by the canonical workspace path, launch provider and applicable endpoint or Copilot host.
 You can change models within that namespace and continue a saved session.
 
 Pass `--state-file /path/to/sessions.sqlite3` on both launches to choose a
@@ -28,8 +28,10 @@ the existing session store, including sessions saved before it was introduced.
 Live sessions reconstruct the conversation from completed runs, independent of
 live-view archive rotation. Before each model call, the agent estimates input
 tokens, including instructions and tool schemas, and reserves the configured
-model output. The CLI defaults to a 32,768-token context window; set
-`--context-window` for the model in use.
+model output. The CLI uses the Anthropic model information endpoint or
+Copilot catalog limits, falling back to 32,768 tokens. An explicit
+`--context-window` takes precedence. Exploration agents inherit the window
+and summarization settings.
 
 Automatic semantic compaction starts when estimated input exceeds the context
 window minus the larger of the compaction reserve and the output reserve. The
@@ -44,10 +46,31 @@ The summary and the last covered message and run ordinal checkpoint with the
 successful run. Subsequent requests load from that boundary and summarize only
 newly covered history. Failed or cancelled runs leave the prior checkpoint
 available. Summary requests share the request budget and rate limiter.
+The summary prompt asks for objectives, constraints, decisions, progress,
+files, blockers and next steps. The checkpoint separately retains up to 128
+recent distinct read paths and 128 changed paths from successful file tools.
+Only a bounded excerpt of these lists goes into subsequent requests.
 
-Use `/compact` or **Compact** while idle to summarize all conversation since
+The SQLite `compaction_history` table retains older checkpoints in order.
+A fork selects the newest checkpoint whose covered messages survive the cut.
+Each child stores its own historical checkpoints. The opt-in
+`--background-compaction` mode computes a checkpoint after a successful idle
+turn at 80% of the configured threshold. The controller checks the session
+snapshot again inside the write transaction before committing the summary,
+usage and inspector trace together. The generation step runs outside that
+transaction, so a foreground turn can proceed while the provider responds.
+Failure falls back to the normal foreground check. A stale or cancelled attempt
+may still incur provider charges.
+
+With automatic compaction on, explicit input-length rejections can trigger
+one recovery attempt per run before any text has streamed. Vega-punk keeps the
+pending message and steering inputs, reduces history, and resends the request.
+It never reruns completed tools. If a summary request is itself too large the
+summarizer can split it into smaller chunks within the same request budget.
+
+Use `/compact [focus]` or **Compact** while idle to summarize all conversation since
 the preceding checkpoint. `--no-auto-compaction` keeps manual compaction
-available. The offline scripted demo retains its local excerpt projection.
+available.
 Live requests may shorten oversized tool results at the hard context limit;
 original observations remain available in the archive. The request inspector
 records both the summarization requests and the conversation projections.
@@ -77,9 +100,16 @@ For finer-grained branching, choose **Fork message** in the terminal or **Fork
 before** / **Fork after** on a browser message. Each included assistant tool
 call keeps its complete results. A partial run has a `fork_boundary` outcome;
 its request inspection is omitted because the original may contain later work.
-A full-session fork can inherit the existing semantic summary. A message fork
-reconstructs its context from the selected prefix, and may compact that prefix
-when the next task starts.
+Both full and message-level forks inherit eligible summaries, including for
+archived runs. A fork before the first checkpoint rebuilds from its raw prefix.
+The origin records the session, run, message and side of the cut.
+
+`/tree` shows the fork relationships. A branch handoff compares complete
+message prefixes and summarizes the divergent source messages into an editable
+draft. A handoff does not silently modify the destination history.
+See [conversation branches and rewind](../README.md#conversation-branches-and-rewind)
+for coordinated undo and redo, and [worktrees](../README.md#isolated-git-worktrees)
+for copying a conversation between checkouts.
 
 Export through a finished run to download a versioned JSONL file. It contains a
 session header, each included run with its messages and tool results, and any

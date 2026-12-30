@@ -2,8 +2,10 @@
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
+from pathlib import Path
 from typing import Literal, Never
 from uuid import uuid4
 
@@ -15,6 +17,7 @@ from eppect import (
     FailReason,
     Fiber,
     from_awaitable,
+    provide_service,
     sync,
 )
 
@@ -23,14 +26,14 @@ from vega_punk.agent import SteeringBoundary
 from vega_punk.background_jobs import BackgroundJobs
 from vega_punk.checkpoints import Checkpoints
 from vega_punk.conversation_context import (
-    extend_memory,
     model_context,
-    run_history,
     transcript_history,
 )
 from vega_punk.domain import (
+    PROVIDERS,
     CompactionCheckpoint,
     ContextWindowExceeded,
+    HookError,
     IncompleteResponse,
     Message,
     ModelError,
@@ -39,36 +42,53 @@ from vega_punk.domain import (
     RunError,
     RunRequest,
     RunResult,
+    ToolCall,
     ToolError,
     UserMessage,
 )
+from vega_punk.extension_host import ExtensionHost
+from vega_punk.extension_tools import Actions
 from vega_punk.file_io import join_owned, run_owned
+from vega_punk.images import DEFAULT_PROMPT, MAX_IMAGES, MAX_INPUT_BYTES, PromptImage
 from vega_punk.planning import workspace_agent
-from vega_punk.question import QuestionPrompt
+from vega_punk.providers import Binding, ModelPool
+from vega_punk.question import AskQuestion, QuestionPrompt
+from vega_punk.run_command import RunCommand
 from vega_punk.run_inspection import inspect_run, instruction_sections, record_request
-from vega_punk.semantic_compaction import LoadedHistory
+from vega_punk.run_projection import (
+    assistant_message,
+    messages_with,
+    text_delta,
+    tool_update,
+    usage_view,
+)
+from vega_punk.semantic_compaction import Compacted, LoadedHistory
 from vega_punk.services import (
     AgentEvent,
     AgentRequirements,
     MessageAdded,
     MessageStarted,
     MessageTextDelta,
+    ModelKey,
     ModelStarted,
     RunFinished,
     ToolFinished,
+    ToolsKey,
     ToolStarted,
 )
 from vega_punk.session_transfer import (
     ForkCopy,
-    archive_sample,
+    archived_history,
     export_line,
-    fork_prefix,
+    plan_fork,
+    plan_rewind,
+    recent_run,
     recent_runs,
     remember_run,
+    retained_checkpoints,
     saved_through,
-    slice_run,
 )
-from vega_punk.tools import Tool
+from vega_punk.tools import ApproveTool, Tool
 from vega_punk.workspace import WorkspacePolicy
 from vega_punk.workspace_diff import WorkspaceDiff
 
@@ -84,6 +104,8 @@ type MutationParams = (
     | w.Delete
     | w.UpdateFollowUps
     | w.ForkSession
+    | w.Rename
+    | w.SelectModel
 )
 type MutationResult = (
     w.Created
@@ -124,10 +146,41 @@ class Session:
     snapshot: w.Snapshot
     memory: str = ""
     checkpoint: CompactionCheckpoint | None = None
+    earlier_checkpoints: tuple[CompactionCheckpoint, ...] = ()
     archive: list[w.ArchivedRun] = field(default_factory=list)
     steering_open: bool = False
+    background_request: RunRequest | None = None
     active_trace: w.RunTrace | None = None
     traces: dict[str, w.RunTrace] = field(default_factory=dict)
+    images: dict[str, PromptImage] = field(default_factory=dict)
+
+    def attach(self, items: tuple[w.Input, ...]) -> tuple[w.ImageRef, ...]:
+        images = _images(items)
+        refs = tuple(
+            w.ImageRef(
+                image_id=sha256(i.data).hexdigest(),
+                media_type=i.media_type,
+                width=i.width,
+                height=i.height,
+            )
+            for i in images
+        )
+        if refs:
+            self.images = {
+                **self.images,
+                **{ref.image_id: i for ref, i in zip(refs, images, strict=True)},
+            }
+        return refs
+
+    def resolve(self, refs: tuple[w.ImageRef, ...]) -> tuple[PromptImage, ...]:
+        return tuple(self.images[ref.image_id] for ref in refs)
+
+    def install_checkpoint(self, checkpoint: CompactionCheckpoint) -> None:
+        if self.checkpoint == checkpoint:
+            return
+        if self.checkpoint is not None:
+            self.earlier_checkpoints = (*self.earlier_checkpoints, self.checkpoint)
+        self.checkpoint = checkpoint
 
 
 @dataclass(frozen=True)
@@ -136,21 +189,41 @@ class Mutation:
     result: MutationResult
 
 
-def _messages_with(
-    snapshot: w.Snapshot, view: w.MessageView
-) -> tuple[w.MessageView, ...]:
-    if any(message.message_id == view.message_id for message in snapshot.messages):
-        return tuple(
-            view if message.message_id == view.message_id else message
-            for message in snapshot.messages
+def _is_compaction(prompt: str) -> bool:
+    return prompt.split(maxsplit=1)[:1] == ["/compact"]
+
+
+def _images(items: tuple[w.Input, ...]) -> tuple[PromptImage, ...]:
+    parts = [item for item in items if isinstance(item, w.ImageInput)]
+    if len(parts) > MAX_IMAGES or sum(len(p.data) for p in parts) > MAX_INPUT_BYTES:
+        raise w.ProtocolError(
+            "invalid_params", "Attach up to four images totalling at most 8 MiB", -32602
         )
-    return snapshot.messages + (view,)
+    try:
+        return tuple(p.image for p in parts)
+    except ValueError as error:
+        raise w.ProtocolError("invalid_params", str(error), -32602) from error
 
 
-def _prompt_text(items: tuple[w.TextInput, ...]) -> str:
-    if not items or not all(item.text.strip() for item in items):
+async def prepare_images(params: MutationParams) -> None:
+    # Warm the per-input cache off the event loop before starting a transaction.
+    if isinstance(params, (w.Start, w.Steer, w.UpdateFollowUps)) and any(
+        isinstance(i, w.ImageInput) for i in params.input
+    ):
+        await asyncio.to_thread(_images, params.input)
+
+
+def _prompt_text(items: tuple[w.Input, ...]) -> str:
+    texts = [item.text for item in items if isinstance(item, w.TextInput)]
+    if not texts and items:
+        return DEFAULT_PROMPT
+    if not texts or not all(text.strip() for text in texts):
         raise w.ProtocolError("invalid_params", "Supply nonempty text input", -32602)
-    prompt = "\n".join(item.text for item in items)
+    prompt = "\n".join(texts)
+    if len(texts) != len(items) and _is_compaction(prompt):
+        raise w.ProtocolError(
+            "invalid_params", "Send images separately from /compact", -32602
+        )
     if len(prompt.encode("utf-8")) > 8000:
         raise w.ProtocolError(
             "invalid_params", "Prompt exceeds 8000 UTF-8 bytes", -32602
@@ -158,28 +231,80 @@ def _prompt_text(items: tuple[w.TextInput, ...]) -> str:
     return prompt
 
 
+def _finished_run(event: RunFinished, provider: Provider) -> w.RunView:
+    if isinstance(event.outcome, ExitSuccess):
+        result = event.outcome.value
+        return w.RunView(
+            run_id=event.run_id,
+            status="completed",
+            stop_reason="compacted" if result.compact_only else "end_turn",
+            model_requests=result.model_requests,
+            usage=usage_view(result.usage) if provider != "embedded" else None,
+        )
+    cause = event.outcome.cause
+    if cause.has_interrupts_only:
+        return w.RunView(
+            run_id=event.run_id, status="cancelled", stop_reason="user_cancelled"
+        )
+    reason = "internal_error"
+    details = ""
+    for item in cause.reasons:
+        if isinstance(item, DieReason) and isinstance(item.defect, ResourceLimit):
+            reason = "resource_limit"
+        elif isinstance(item, FailReason):
+            if isinstance(item.error, HookError):
+                reason = "hook_error"
+                details = item.error.message
+            elif isinstance(item.error, ModelError):
+                reason = "provider_error"
+            elif isinstance(item.error, RequestLimitReached):
+                reason = "request_limit"
+            elif isinstance(item.error, IncompleteResponse):
+                reason = "incomplete_response"
+            elif isinstance(item.error, ContextWindowExceeded):
+                reason = "context_limit"
+                details = (
+                    f"The required input is estimated at {item.error.estimated_input_tokens:,} tokens "
+                    f"against a budget of {item.error.input_budget_tokens:,}. "
+                    "Increase --context-window or reduce the required context."
+                )
+    return w.RunView(
+        run_id=event.run_id,
+        status="failed",
+        stop_reason=reason,
+        error=w.Failure(
+            kind=reason,
+            message=details or "The run ended with " + reason.replace("_", " "),
+        ),
+    )
+
+
 class Controller:
     def __init__(
         self,
         workspace_label: str,
         *,
-        model: str = "scripted-demo",
-        provider: Provider = "demo",
+        model: str = "embedded",
+        provider: Provider = "embedded",
         policy: WorkspacePolicy = WorkspacePolicy(),
         project_instructions: str = "",
     ) -> None:
         self.instance_id = uuid4().hex
         self.workspace_label = workspace_label
         self.model = model
+        self.pool: ModelPool | None = None
         self.provider = provider
         self.project_instructions = project_instructions
         self.execution_policy = policy.label
         self.file_edits = policy.allow_edits
         self.allow_explore = "explore" in policy.extra_tools
+        self.editor_question: AskQuestion | None = None
+        self.approve_tool: ApproveTool | None = None
+        self.editor_approval: ApproveTool | None = None
+        self.extensions: ExtensionHost | None = None
         self.allow_question = "question" in policy.core_tools
-        self.allow_demo_file = bool({"read_file", "read"} & policy.core_tools)
         self.command_timeout_seconds = policy.command_timeout_seconds
-        self.context_window_tokens = policy.context_window_tokens
+        self.context_window_tokens = policy.context_window_tokens or 32768
         self.compaction = policy.compaction
         self.output_reserve_tokens = 1024
         self.storage_status: Literal["memory", "ready", "failed"] = "memory"
@@ -199,9 +324,40 @@ class Controller:
         self.workspace_diff: WorkspaceDiff | None = None
         self._question_waiters: dict[str, asyncio.Future[str]] = {}
         self.launch: Launch | None = None
+        self.prepare_background: Callable[[w.Snapshot, RunRequest], None] | None = None
+        self.branch_summary: (
+            Callable[[w.BranchSummary], Awaitable[w.Handoff]] | None
+        ) = None
         self.interrupt: Callable[[Fiber[RunResult, RunError]], None] | None = None
 
+    async def reload_config(self) -> w.Catalog:
+        if not self.extensions:
+            raise w.ProtocolError("unavailable", "No workspace configuration")
+        setup = await self.extensions.refresh()
+        self.project_instructions = setup.config.instructions
+        self.allow_explore = "explore" in setup.policy.extra_tools
+        self.allow_question = "question" in setup.policy.core_tools
+        self.execution_policy = setup.policy.label
+        self.file_edits = setup.policy.allow_edits
+        return setup.catalog
+
+    async def prepare_followup(self, event: RunFinished) -> None:
+        key = self.run_sessions.get(event.run_id)
+        if key and self.extensions and self.sessions[key].snapshot.follow_ups:
+            try:
+                await self.reload_config()
+            except w.ProtocolError:
+                # _begin pauses the queue if the new settings are invalid.
+                pass
+
     def emit(self, event: AgentEvent) -> Effect[None, Never, Never]:
+        if isinstance(event, RunFinished) and self.extensions:
+
+            async def finish() -> None:
+                await self.prepare_followup(event)
+                self._project(event)
+
+            return from_awaitable(finish)
         return sync(lambda: self._project(event))
 
     def initialize(self, params: w.Initialize) -> w.Initialized:
@@ -213,6 +369,8 @@ class Controller:
             server_instance_id=self.instance_id,
             model=self.model,
             provider=self.provider,
+            reasoning=self.pool.default.reasoning if self.pool else "default",
+            providers=PROVIDERS if self.pool else (),
             execution_policy=self.execution_policy,
             file_edits=self.file_edits,
             command_timeout_seconds=self.command_timeout_seconds
@@ -222,30 +380,25 @@ class Controller:
                 "vega.snapshot_notifications",
                 "vega.session_delete",
                 "vega.run",
+                "vega.images",
                 "vega.run_steer",
                 "vega.plan",
                 "vega.follow_ups",
                 "vega.session_fork",
+                "vega.rollback",
+                "vega.session_rename",
                 "vega.session_export",
                 "vega.session_history",
                 "vega.run_inspection",
             )
+            + (("vega.extensions", "vega.approvals") if self.extensions else ())
+            + (("vega.model",) if self.pool else ())
             + (("vega.changes",) if self.checkpoints else ())
-            + (("vega.question",) if self.allow_question else ())
-            + (("vega.demo",) if self.provider == "demo" else ())
-            + (
-                ("vega.demo_file",)
-                if self.provider == "demo" and self.allow_demo_file
-                else ()
-            )
-            + (
-                ("vega.demo_question",)
-                if self.provider == "demo" and self.allow_question
-                else ()
-            ),
+            + (("vega.question",) if self.allow_question else ()),
             storage_status=self.storage_status,
             capabilities=w.Capabilities(
-                text_deltas=self.provider != "demo",
+                approvals=self.extensions is not None,
+                text_deltas=self.provider != "embedded",
                 durable_sessions=self.durable_sessions,
             ),
             limits=w.Limits(),
@@ -255,11 +408,141 @@ class Controller:
         )
 
     async def dispatch(self, request: w.RpcRequest) -> w.RpcResult:
+        if request.method == "config/reload":
+            return await self.reload_config()
+        if request.method == "session/model":
+            return await self.mutate(w.decode_params(request.params, w.SelectModel))
+        if request.method == "run/start":
+            return await self.mutate(w.decode_params(request.params, w.Start))
+        if request.method == "run/steer":
+            return await self.mutate(w.decode_params(request.params, w.Steer))
+        if request.method == "session/follow_ups":
+            return await self.mutate(w.decode_params(request.params, w.UpdateFollowUps))
+        if request.method == "session/rollback":
+            return await self.rollback(w.decode_params(request.params, w.Rollback))
+        if request.method == "session/summarize_branch":
+            if self.branch_summary is None:
+                raise w.ProtocolError(
+                    "unavailable", "A live model is required for branch summaries"
+                )
+            return await self.branch_summary(
+                w.decode_params(request.params, w.BranchSummary)
+            )
         if request.method == "run/changes":
             return await self.changes(w.decode_params(request.params, w.Changes))
         if request.method == "run/undo":
             return await self.changes(w.decode_params(request.params, w.Undo))
         return self.handle(request)
+
+    async def rollback(self, params: w.Rollback) -> w.RollbackResult:
+        return await join_owned(asyncio.create_task(self._rollback(params)))
+
+    async def _rollback(self, params: w.Rollback) -> w.RollbackResult:
+        if (
+            not self.accepting
+            or self.storage_status == "failed"
+            or params.server_instance_id != self.instance_id
+        ):
+            raise w.ProtocolError("unavailable", "Refresh the workspace first")
+        selected = self._session(params.session_id).snapshot
+        if (
+            self._restoring
+            or self.run_sessions
+            or (self.background_jobs and self.background_jobs.running)
+        ):
+            raise w.ProtocolError(
+                "session_busy", "Finish runs and background jobs before rewinding"
+            )
+        if selected.seq != params.expected_seq:
+            raise w.ProtocolError("conflict", "Session changed. Preview again.")
+        source = selected
+        first = params.first_run
+        if params.redo:
+            origin = selected.forked_from
+            if origin is None or not origin.rewind or selected.seq != 0:
+                raise w.ProtocolError(
+                    "conflict", "Redo requires an unchanged rewind branch"
+                )
+            source = self._session(origin.session_id).snapshot
+            first = origin.ordinal
+            if not source.runs or source.runs[-1].run_id != origin.rewind_head:
+                raise w.ProtocolError("conflict", "The original branch has changed")
+        last = saved_through(source, None)
+        if (
+            not last
+            or source.follow_ups
+            or (first is not None and not 1 <= first <= last)
+        ):
+            raise w.ProtocolError(
+                "conflict", "Select a conversation turn without queued follow-ups"
+            )
+        self._restoring = True
+        try:
+            archived = await self._rewind_archive(
+                source, first or max(1, last - len(source.runs) + 1)
+            )
+            history = (*archived.values(), *recent_runs(source, last))
+            plan = plan_rewind(history, first)
+            journal = self.checkpoints
+            review = (
+                await run_owned(
+                    lambda token: journal.rollback(
+                        source.session_id, plan.changes, params.redo, False, token
+                    )
+                )
+                if journal
+                else w.Review(files=())
+            )
+            if journal is None and any(edited for _, edited in plan.changes):
+                raise w.ProtocolError(
+                    "conflict",
+                    "This branch lacks the file checkpoints needed for rollback",
+                )
+            destination = source.session_id
+            if params.confirm:
+                if any(item.status != "ready" for item in review.files):
+                    raise w.ProtocolError(
+                        "conflict", "Files changed since the run. Review changes first."
+                    )
+                if not params.redo:
+                    fork = w.ForkSession(
+                        server_instance_id=self.instance_id,
+                        mutation_id=uuid4().hex,
+                        session_id=source.session_id,
+                        through=plan.first,
+                        message_id=plan.message_id,
+                        before_message=True,
+                    )
+                    destination = (await self._save_rewind(fork, archived)).session_id
+                if journal and review.files:
+                    await run_owned(
+                        lambda token: journal.rollback(
+                            source.session_id, plan.changes, params.redo, True, token
+                        )
+                    )
+            return w.RollbackResult(
+                session_id=destination,
+                prompt=plan.prompt,
+                files=review.files,
+                incomplete=review.incomplete,
+                applied=params.confirm,
+            )
+        except sqlite3.Error as error:
+            raise w.ProtocolError(
+                "storage_unavailable", "Cannot access file checkpoints"
+            ) from error
+        finally:
+            self._restoring = False
+
+    async def _rewind_archive(
+        self, source: w.Snapshot, first: int
+    ) -> dict[int, w.ArchivedRun]:
+        return {e.ordinal: e for e in self._session(source.session_id).archive}
+
+    async def _save_rewind(
+        self, params: w.ForkSession, archived: dict[int, w.ArchivedRun]
+    ) -> w.Created:
+        return self._fork_session(params, archived, rewind=True)
 
     async def changes(self, params: w.Changes) -> w.Review:
         return await join_owned(asyncio.create_task(self._changes(params)))
@@ -269,7 +552,13 @@ class Controller:
         if not self.accepting or journal is None or self.storage_status == "failed":
             raise w.ProtocolError("unavailable", "File checkpoints are unavailable")
         snapshot = self._session(params.session_id).snapshot
-        if self._restoring or snapshot.active_run_id == params.run_id:
+        if (
+            self._restoring
+            or snapshot.active_run_id == params.run_id
+            or (
+                self.background_jobs and self.background_jobs.running_for(params.run_id)
+            )
+        ):
             raise w.ProtocolError(
                 "session_busy", "Wait for the current operation to finish"
             )
@@ -299,7 +588,146 @@ class Controller:
             if restoring:
                 self._restoring = False
 
+    def summary_snapshot(self, session_id: str) -> w.Snapshot:
+        return self._session(session_id).snapshot
+
+    def background_ready(self, view: w.Snapshot) -> bool:
+        session = self.sessions.get(view.session_id)
+        return (
+            self.accepting
+            and not self._restoring
+            and view.active_run_id is None
+            and session is not None
+            and session.snapshot is view
+        )
+
+    async def background_history(
+        self, view: w.Snapshot
+    ) -> tuple[CompactionCheckpoint | None, LoadedHistory]:
+        checkpoint = self._session(view.session_id).checkpoint
+        return checkpoint, await self.semantic_history(view, checkpoint)
+
+    async def install_background(
+        self,
+        view: w.Snapshot,
+        trace: w.RunTrace,
+        result: Compacted,
+    ) -> None:
+        self._apply_background(view, trace, result)
+
+    def _apply_background(
+        self,
+        view: w.Snapshot,
+        trace: w.RunTrace,
+        result: Compacted,
+    ) -> None:
+        # Recheck the exact snapshot inside the durable transaction. Model calls
+        # run outside the lock and may have raced with a rename or another turn.
+        if not self.background_ready(view):
+            return
+        run = view.runs[-1]
+        if run.usage is None or trace.run_id != run.run_id:
+            return
+        session = self._session(view.session_id)
+        updated = msgspec.structs.replace(
+            run,
+            usage=usage_view(result.usage, run.usage),
+            model_requests=len(trace.requests),
+        )
+        self._commit(
+            session,
+            msgspec.structs.replace(view, runs=view.runs[:-1] + (updated,)),
+            "run/updated",
+            w.EventData(run=updated),
+        )
+        self._retain_trace(session, trace)
+        session.install_checkpoint(result.checkpoint)
+
+    def binding(self, view: w.Snapshot) -> Binding | None:
+        if self.pool is None:
+            return None
+        binding = self.pool.models.get(view.selection or self.pool.default)
+        if binding is None:
+            raise w.ProtocolError(
+                "unavailable", "Select a model before sending a message"
+            )
+        if view.selection_endpoint and binding.endpoint_id != view.selection_endpoint:
+            raise w.ProtocolError(
+                "conflict",
+                "The configured endpoint changed. Select the model again to use this destination.",
+            )
+        return binding
+
+    async def prepare_model(self, params: MutationParams) -> None:
+        if (
+            self.extensions
+            and params.mutation_id not in self.mutations
+            and (
+                isinstance(params, (w.Start, w.Steer))
+                or (isinstance(params, w.UpdateFollowUps) and params.action != "remove")
+            )
+        ):
+            await self.reload_config()
+        if (
+            not isinstance(params, (w.SelectModel, w.Start, w.UpdateFollowUps))
+            or (isinstance(params, w.UpdateFollowUps) and params.action != "resume")
+            or params.mutation_id in self.mutations
+        ):
+            return
+        if params.server_instance_id != self.instance_id:
+            raise w.ProtocolError(
+                "instance_changed",
+                "Backend restarted. Refresh before selecting a model.",
+            )
+        if not self.pool:
+            if isinstance(params, w.SelectModel):
+                raise w.ProtocolError("unavailable", "Model switching unavailable")
+            return
+        session = self._session(params.session_id)
+        if isinstance(params, w.SelectModel):
+            self._check_selection(session.snapshot, params)
+        choice = (
+            params.selection
+            if isinstance(params, w.SelectModel)
+            else session.snapshot.selection or self.pool.default
+        )
+        if not choice.model:
+            raise w.ProtocolError(
+                "invalid_params",
+                "Choose a model first with /model or the model picker",
+                -32602,
+            )
+        if choice.provider != "anthropic" and (
+            self.compaction.native
+            or (session.checkpoint and session.checkpoint.signature)
+        ):
+            raise w.ProtocolError(
+                "invalid_params", "Native compaction requires direct Anthropic", -32602
+            )
+        binding = await self.pool.resolve(choice)
+        if binding.window <= max(
+            self.output_reserve_tokens, self.compaction.reserve_tokens or 0
+        ):
+            raise w.ProtocolError(
+                "invalid_params",
+                "Model context window is smaller than the token reserve",
+                -32602,
+            )
+
+    def _check_selection(self, view: w.Snapshot, params: w.SelectModel) -> None:
+        if view.seq != params.expected_seq:
+            raise w.ProtocolError(
+                "conflict", "Session changed. Refresh the session first."
+            )
+        if view.active_run_id or view.follow_ups:
+            raise w.ProtocolError(
+                "session_busy",
+                "Finish the run and queued prompts before changing model",
+            )
+
     async def mutate(self, params: MutationParams) -> MutationResult:
+        await self.prepare_model(params)
+        await prepare_images(params)
         return self._mutate(params)
 
     async def snapshots(self) -> tuple[w.Snapshot, ...]:
@@ -351,7 +779,7 @@ class Controller:
         )
         async for entry in self.session_history(snapshot, through):
             yield export_line("run", entry=entry)
-            trace = await self._load_trace(snapshot.session_id, entry.run.run_id)
+            trace = await self.load_trace(snapshot.session_id, entry.run.run_id)
             if trace is not None:
                 yield export_line("request_trace", trace=trace)
 
@@ -371,7 +799,13 @@ class Controller:
             if entry.ordinal >= start:
                 yield entry
 
-    async def _semantic_history(
+    async def image(self, session_id: str, image_id: str) -> PromptImage:
+        image = self._session(session_id).images.get(image_id)
+        if image is None:
+            raise w.ProtocolError("not_found", "Image is unavailable")
+        return image
+
+    async def semantic_history(
         self, snapshot: w.Snapshot, checkpoint: CompactionCheckpoint | None
     ) -> LoadedHistory:
         messages: list[Message] = []
@@ -382,19 +816,41 @@ class Controller:
             if checkpoint is not None and checkpoint.through_ordinal is not None
             else 1
         )
+        refs: dict[str, tuple[w.ImageRef, ...]] = {}
         async for entry in self.session_history(snapshot, through, start=start):
-            messages.extend(
-                run_history(
-                    entry.run,
-                    entry.messages,
-                    {tool.tool_call_id: tool for tool in entry.tools},
-                )
-            )
+            messages.extend(archived_history(entry))
             for message in entry.messages:
                 ordinals[message.message_id] = entry.ordinal
+                if message.images:
+                    refs[message.message_id] = message.images
+        # Leave room for the current turn and text when images expand to base64.
+        # Load newest first so a long archive never loads every screenshot.
+        remaining = 10 * 1024 * 1024
+        for index in reversed(range(len(messages))):
+            item = messages[index]
+            if not isinstance(item, UserMessage) or item.message_id not in refs:
+                continue
+            pictures: list[PromptImage] = []
+            for ref in refs[item.message_id]:
+                if remaining <= 0:
+                    break
+                picture = await self.image(snapshot.session_id, ref.image_id)
+                remaining -= len(picture.data)
+                if remaining < 0:
+                    break
+                pictures.append(picture)
+            omitted = len(refs[item.message_id]) - len(pictures)
+            note = (
+                f"\n[{omitted} earlier image(s) omitted for request size]"
+                if omitted
+                else ""
+            )
+            messages[index] = replace(
+                item, content=item.content + note, images=tuple(pictures)
+            )
         return LoadedHistory(tuple(messages), ordinals, through + 1)
 
-    async def _load_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
+    async def load_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
         return self._session(session_id).traces.get(run_id)
 
     def _run_inspection(self, params: w.InspectRun) -> w.RunInspection:
@@ -425,6 +881,8 @@ class Controller:
                 return self.initialize(w.decode_params(raw, w.Initialize))
             case "session/create":
                 return self._mutate(w.decode_params(raw, w.Create))
+            case "session/rename":
+                return self._mutate(w.decode_params(raw, w.Rename))
             case "session/delete":
                 return self._mutate(w.decode_params(raw, w.Delete))
             case "session/fork":
@@ -479,7 +937,10 @@ class Controller:
                 "instance_changed",
                 "Backend restarted; reconcile before submitting work",
             )
-        fingerprint = type(params).__name__.encode() + msgspec.json.encode(params)
+        fingerprint = (
+            type(params).__name__.encode()
+            + sha256(msgspec.json.encode(params)).digest()
+        )
         previous = self.mutations.get(params.mutation_id)
         if previous is not None:
             if previous.fingerprint != fingerprint:
@@ -504,6 +965,42 @@ class Controller:
             result: MutationResult = self._create(params)
         elif isinstance(params, w.Delete):
             result = self._delete(params)
+        elif isinstance(params, w.SelectModel):
+            session = self._session(params.session_id)
+            self._check_selection(session.snapshot, params)
+            if not self.pool or params.selection not in self.pool.models:
+                raise w.ProtocolError("unavailable", "Model is unavailable")
+            self._commit(
+                session,
+                msgspec.structs.replace(
+                    session.snapshot,
+                    selection=params.selection,
+                    selection_endpoint=self.pool.models[params.selection].endpoint_id,
+                ),
+                "session/updated",
+                w.EventData(mutation_id=params.mutation_id),
+            )
+            result = w.Created(session_id=params.session_id, seq=session.snapshot.seq)
+        elif isinstance(params, w.Rename):
+            session = self._session(params.session_id)
+            title = " ".join(params.title.split())
+            if not title or len(title) > 60 or not title.isprintable():
+                raise w.ProtocolError(
+                    "invalid_params",
+                    "Enter a printable title of 1–60 characters",
+                    -32602,
+                )
+            if session.snapshot.seq != params.expected_seq:
+                raise w.ProtocolError(
+                    "conflict", "Session changed. Refresh the session first."
+                )
+            self._commit(
+                session,
+                msgspec.structs.replace(session.snapshot, title=title),
+                "session/updated",
+                w.EventData(mutation_id=params.mutation_id),
+            )
+            result = w.Created(session_id=params.session_id, seq=session.snapshot.seq)
         elif isinstance(params, w.ForkSession):
             result = self._fork_session(params, fork_entries)
         elif isinstance(params, w.Start):
@@ -520,83 +1017,38 @@ class Controller:
         return result
 
     def _fork_session(
-        self, params: w.ForkSession, archived_entries: dict[int, w.ArchivedRun] | None
+        self,
+        params: w.ForkSession,
+        archived_entries: dict[int, w.ArchivedRun] | None,
+        *,
+        rewind: bool = False,
     ) -> w.Created:
         source = self._session(params.session_id)
-        snapshot = source.snapshot
-        through = saved_through(snapshot, params.through)
-        if params.before_message and params.message_id is None:
-            raise w.ProtocolError(
-                "invalid_params", "A before-message fork requires a message ID", -32602
-            )
-        if params.message_id is not None and (params.through is None or not through):
-            raise w.ProtocolError(
-                "invalid_params",
-                "A message fork requires a finished run ordinal",
-                -32602,
-            )
-        prefix = fork_prefix(snapshot, through)
         if archived_entries is None:
             archived_entries = {run.ordinal: run for run in source.archive}
-        if through <= snapshot.archived_runs:
-            tail = tuple(
-                archived_entries[ordinal] for ordinal in range(prefix + 1, through + 1)
-            )
-            memory = ""
-            for ordinal in archive_sample(prefix):
-                memory = remember_run(memory, archived_entries[ordinal])
-        else:
-            tail = recent_runs(snapshot, through)
-            memory = source.memory
         identity = uuid4().hex
-        forked_from = (
-            w.ForkOrigin(
-                session_id=snapshot.session_id,
-                run_id=tail[-1].run.run_id,
-                ordinal=through,
-                message_id=params.message_id,
-            )
-            if tail
-            else None
+        plan = plan_fork(
+            source.snapshot,
+            source.memory,
+            params,
+            archived_entries,
+            identity,
+            rewind=rewind,
         )
-        partial = None
-        if params.message_id is not None:
-            selected = tail[-1]
-            boundary = slice_run(
-                selected, params.message_id, before=params.before_message
-            )
-            if boundary != selected:
-                partial = selected.run.run_id
-            tail = tail[:-1] + ((boundary,) if boundary is not None else ())
-        candidate, rolled_out = self._trim_snapshot(
-            w.Snapshot(
-                session_id=identity,
-                workspace_id=snapshot.workspace_id,
-                seq=0,
-                active_run_id=None,
-                title=snapshot.title[:51] + " (fork)",
-                runs=tuple(entry.run for entry in tail),
-                messages=tuple(message for entry in tail for message in entry.messages),
-                tools=tuple(tool for entry in tail for tool in entry.tools),
-                steering=tuple(item for entry in tail for item in entry.steering),
-                archived_runs=prefix,
-                forked_from=forked_from,
-            )
-        )
+        candidate, rolled_out = self._trim_snapshot(plan.snapshot)
         if len(msgspec.json.encode(candidate)) > 524288:
             raise ResourceLimit("The selected run is too large to fork")
-        checkpoint = (
-            source.checkpoint
-            if params.message_id is None and through == saved_through(snapshot, None)
-            else None
+        checkpoints = source.earlier_checkpoints + (
+            (source.checkpoint,) if source.checkpoint else ()
         )
-        session = Session(candidate, memory, checkpoint=checkpoint)
-        copy = ForkCopy(
-            snapshot.session_id,
-            prefix,
-            tuple(entry.run.run_id for entry in tail if entry.run.run_id != partial),
+        valid = retained_checkpoints(candidate, checkpoints)
+        session = Session(
+            candidate,
+            plan.memory,
+            checkpoint=valid[-1] if valid else None,
+            earlier_checkpoints=valid[:-1],
         )
-        self._copy_fork(source, session, copy)
+        self._copy_fork(source, session, plan.copy)
         for entry in rolled_out:
             session.memory = remember_run(session.memory, entry)
             self._archive_run(session, entry)
@@ -605,6 +1057,17 @@ class Controller:
 
     def _copy_fork(self, source: Session, target: Session, copy: ForkCopy) -> None:
         target.archive = source.archive[: copy.prefix]
+        views: tuple[w.ArchivedRun | w.Snapshot, ...] = (
+            *target.archive,
+            target.snapshot,
+        )
+        retained = {
+            r.image_id
+            for view in views
+            for message in view.messages
+            for r in message.images
+        }
+        target.images = {i: source.images[i] for i in retained}
         identities = {entry.run.run_id for entry in target.archive}.union(copy.tail_ids)
         target.traces = {
             run_id: trace
@@ -707,24 +1170,32 @@ class Controller:
                 "conflict", "Session changed; refresh before submitting"
             )
         return self._begin(
-            session, _prompt_text(params.input), params.extensions, params.mutation_id
+            session,
+            _prompt_text(params.input),
+            params.extensions,
+            params.mutation_id,
+            images=session.attach(params.input),
         )
 
-    def _check_extensions(self, extensions: w.Extensions) -> None:
-        if (
-            extensions.demo is not None
-            and extensions.demo.ask_question
-            and not self.allow_question
-        ):
-            raise w.ProtocolError(
-                "invalid_params", "Interactive prompts are disabled", -32602
-            )
-        if self.provider != "demo" and extensions.demo is not None:
+    def _check_compaction(self, prompt: str) -> bool:
+        compact_only = _is_compaction(prompt)
+        if compact_only and self.provider == "embedded":
             raise w.ProtocolError(
                 "invalid_params",
-                "Demo options are unavailable for this provider",
+                "Semantic compaction requires a live model provider",
                 -32602,
             )
+        return compact_only
+
+    def _expand(self, prompt: str) -> str:
+        try:
+            return (
+                self.extensions.snapshot().config.expand(prompt)
+                if self.extensions
+                else prompt
+            )
+        except (ValueError, RecursionError) as error:
+            raise w.ProtocolError("invalid_params", str(error), -32602) from error
 
     def _begin(
         self,
@@ -733,23 +1204,39 @@ class Controller:
         extensions: w.Extensions,
         mutation_id: str | None,
         *,
+        images: tuple[w.ImageRef, ...] = (),
         consume_follow_up: bool = False,
     ) -> w.Accepted:
         old = session.snapshot
+        binding = self.binding(old)
+        choice = old.selection or (self.pool.default if self.pool else None)
         if self.launch is None:
             raise w.ProtocolError("unavailable", "Runtime is not ready")
-        compact_only = prompt.strip() == "/compact"
-        if compact_only and self.provider == "demo":
-            raise w.ProtocolError(
-                "invalid_params",
-                "Semantic compaction requires a live model provider",
-                -32602,
+        original = prompt
+        prompt = self._expand(prompt)
+        setup = self.extensions.snapshot() if self.extensions else None
+        seen: set[Path] = set()
+        try:
+            project = (
+                setup.config.context(prompt, seen)
+                if setup
+                else self.project_instructions
             )
-        semantic = self.provider != "demo"
-        self._check_extensions(extensions)
-        demo = extensions.demo or w.DemoOptions()
+            parts = original.split(maxsplit=2)
+            if setup and parts[:1] == ["/skill"] and len(parts) > 1:
+                project += "\n\n" + setup.config.entries["/skill " + parts[1]].render(
+                    ""
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            raise w.ProtocolError("invalid_params", str(error), -32602) from error
+        compact_only = self._check_compaction(prompt)
+        if compact_only and images:
+            raise w.ProtocolError(
+                "invalid_params", "Send images separately from /compact", -32602
+            )
+        semantic = self.provider != "embedded"
         todos = old.runs[-1].todos if old.runs else ()
-        instructions = extensions.run.instructions or demo.instructions
+        instructions = extensions.run.instructions
         memory = session.memory
         if todos:
             checklist = (
@@ -767,9 +1254,8 @@ class Controller:
                 "task before implementing it."
             )
         sections = instruction_sections(
-            self.project_instructions,
+            project,
             instructions,
-            demo if self.provider == "demo" else None,
         )
         identity = uuid4().hex
         run = w.RunView(
@@ -779,12 +1265,13 @@ class Controller:
             message_id=identity + ":user",
             run_id=identity,
             role="user",
+            images=images,
             parts=(w.TextPart(part_id=identity + ":prompt", text=prompt),),
         )
         candidate = msgspec.structs.replace(
             old,
             active_run_id=identity,
-            title=old.title if old.runs else prompt[:60],
+            title=old.title if old.runs or old.title != "New session" else prompt[:60],
             runs=old.runs + (run,),
             messages=old.messages + (user,),
             follow_ups=old.follow_ups[1:] if consume_follow_up else old.follow_ups,
@@ -801,48 +1288,89 @@ class Controller:
         trace = w.RunTrace(
             run_id=identity,
             prompt=w.RecordedPrompt(
-                provider=self.provider, model=self.model, sections=sections
+                provider=choice.provider if choice else self.provider,
+                model=choice.model if choice else self.model,
+                reasoning=choice.reasoning if choice else "default",
+                sections=sections,
             ),
         )
         session.active_trace = trace
         self._retain_trace(session, trace)
         request = RunRequest(
             prompt,
+            images=session.resolve(images),
             instructions="".join(section.text for section in sections),
             history=()
             if semantic
             else model_context(identity, transcript_history(session.snapshot), memory),
             max_model_requests=16,
             max_tool_calls_per_reply=8,
-            context_window_tokens=self.context_window_tokens,
+            context_window_tokens=binding.window
+            if binding
+            else self.context_window_tokens,
             output_reserve_tokens=self.output_reserve_tokens,
             compaction=self.compaction if semantic else None,
             checkpoint=session.checkpoint if semantic else None,
             compact_only=compact_only,
         )
+        session.background_request = request if semantic and not compact_only else None
         # The memory controller schedules immediately; durable dispatch defers
         # the fork until its checkpoint commits. ManagedRuntime owns the root.
         launch = self.launch
 
         def start() -> None:
             diff = self.workspace_diff
-            self.roots[identity] = launch(
-                workspace_agent(
-                    request,
-                    plan=extensions.run.plan,
-                    allow_explore=self.allow_explore,
-                    checkpoints=self.checkpoints,
-                    session_id=old.session_id,
-                    session_tools=self.session_tools.get(old.session_id, ()),
-                    run_id=identity,
-                    take_steering=lambda boundary: self._boundary(identity, boundary),
-                    prepare=diff.prepare(identity) if diff is not None else None,
-                    load_history=from_awaitable(
-                        lambda: self._semantic_history(old, request.checkpoint)
+            actions = None
+            if setup:
+                if "diff" not in setup.policy.extra_tools or extensions.run.plan:
+                    diff = None
+                runner = None
+                if (
+                    setup.config.hooks or setup.config.custom
+                ) and not extensions.run.plan:
+                    journal = self.checkpoints
+                    runner = RunCommand(
+                        setup.config.root,
+                        timeout_seconds=self.command_timeout_seconds,
+                        journal=(lambda: journal.command(old.session_id, identity))
+                        if journal
+                        else None,
                     )
-                    if semantic
-                    else None,
+                actions = Actions(
+                    setup.config,
+                    old.session_id,
+                    identity,
+                    runner,
+                    self.approve_action,
+                    self.approve_tool,
+                    setup.policy.ask_each,
+                    seen,
+                    prompt=prompt,
                 )
+            effect = workspace_agent(
+                request,
+                plan=extensions.run.plan,
+                allow_explore="explore" in setup.policy.extra_tools
+                if setup
+                else self.allow_explore,
+                actions=actions,
+                checkpoints=self.checkpoints,
+                session_id=old.session_id,
+                approve=self.approve_tool,
+                session_tools=self.session_tools.get(old.session_id, ()),
+                run_id=identity,
+                take_steering=lambda boundary: self._boundary(identity, boundary),
+                prepare=diff.prepare(identity) if diff is not None else None,
+                load_history=from_awaitable(
+                    lambda: self.semantic_history(old, request.checkpoint)
+                )
+                if semantic
+                else None,
+            )
+            if setup:
+                effect = provide_service(ToolsKey, setup.registry)(effect)
+            self.roots[identity] = launch(
+                provide_service(ModelKey, binding.model)(effect) if binding else effect
             )
 
         self._schedule(start)
@@ -873,18 +1401,13 @@ class Controller:
                 raise w.ProtocolError(
                     "resource_exhausted", "This session's follow-up queue is full"
                 )
-            self._check_extensions(params.extensions)
             prompt = _prompt_text(params.input)
-            if self.provider == "demo" and prompt.strip() == "/compact":
-                raise w.ProtocolError(
-                    "invalid_params",
-                    "Semantic compaction requires a live model provider",
-                    -32602,
-                )
+            self._check_compaction(self._expand(prompt))
             follow_up_id = uuid4().hex
             queue += (
                 w.FollowUp(
                     follow_up_id=follow_up_id,
+                    images=session.attach(params.input),
                     text=prompt,
                     extensions=params.extensions,
                 ),
@@ -919,6 +1442,7 @@ class Controller:
                     queue[0].text,
                     queue[0].extensions,
                     params.mutation_id,
+                    images=queue[0].images,
                     consume_follow_up=True,
                 )
             queue = tuple(item for item in queue if item.follow_up_id != follow_up_id)
@@ -941,8 +1465,14 @@ class Controller:
             raise w.ProtocolError(
                 "run_not_steerable", "This run is no longer accepting steering"
             )
-        prompt = _prompt_text(params.input)
-        if prompt.strip() == "/compact":
+        prompt = self._expand(_prompt_text(params.input))
+        if prompt.split(maxsplit=1)[:1] == ["/skill"]:
+            raise w.ProtocolError(
+                "invalid_params",
+                "Queue the skill as a follow-up or start an idle turn",
+                -32602,
+            )
+        if _is_compaction(prompt):
             raise w.ProtocolError(
                 "invalid_params",
                 "Wait for the active run or queue /compact as its follow-up",
@@ -951,6 +1481,7 @@ class Controller:
         message = w.SteeringView(
             message_id=uuid4().hex,
             run_id=params.run_id,
+            images=session.attach(params.input),
             text=prompt,
         )
         self._commit(
@@ -1012,6 +1543,7 @@ class Controller:
         messages: tuple[w.MessageView, ...] = tuple(
             w.MessageView(
                 message_id=item.message_id,
+                images=item.images,
                 run_id=run_id,
                 role="user",
                 parts=(
@@ -1034,11 +1566,36 @@ class Controller:
         jobs = self.background_jobs
         if jobs is not None:
             self._schedule(lambda: jobs.acknowledge(run_id, pending))
-        return tuple(UserMessage(item.message_id, item.text) for item in pending)
+        return tuple(
+            UserMessage(item.message_id, item.text, images=session.resolve(item.images))
+            for item in pending
+        )
+
+    async def approve_action(self, run_id: str, call: ToolCall) -> bool:
+        if self.editor_approval:
+            return await self.editor_approval(run_id, call)
+        question = w.QuestionView(
+            question_id=uuid4().hex,
+            run_id=run_id,
+            tool_call_id=run_id + ":" + call.call_id,
+            question=f"Approve {call.name} once?\n{call.arguments_json}",
+            options=("Deny", "Allow once"),
+            approval=True,
+        )
+        waiter: asyncio.Future[str] = asyncio.Future()
+        try:
+            await self._open_question(question, waiter)
+            return await waiter == "Allow once"
+        except w.ProtocolError, ResourceLimit:
+            return False
+        finally:
+            self._question_waiters.pop(question.question_id, None)
 
     async def ask_question(
         self, run_id: str, call_id: str, prompt: QuestionPrompt
     ) -> str | ToolError:
+        if self.editor_question is not None:
+            return await self.editor_question(run_id, call_id, prompt)
         question = w.QuestionView(
             question_id=uuid4().hex,
             run_id=run_id,
@@ -1105,10 +1662,16 @@ class Controller:
             raise w.ProtocolError(
                 "conflict", "This question is no longer waiting for an answer"
             )
+        if params.approval != question.approval or (
+            question.approval and params.answer not in question.options
+        ):
+            raise w.ProtocolError(
+                "invalid_params", "Use the approval controls for this action", -32602
+            )
         answer = _prompt_text((w.TextInput(text=params.answer),))
         tools = tuple(
             msgspec.structs.replace(tool, output=w.TextOutput(text=answer))
-            if tool.tool_call_id == question.tool_call_id
+            if tool.tool_call_id == question.tool_call_id and not question.approval
             else tool
             for tool in old.tools
         )
@@ -1236,12 +1799,7 @@ class Controller:
             raise ResourceLimit("Session retained-state budget exhausted")
         session.snapshot = candidate
         for entry in archived:
-            older = run_history(
-                entry.run,
-                entry.messages,
-                {tool.tool_call_id: tool for tool in entry.tools},
-            )
-            session.memory = extend_memory(session.memory, older)
+            session.memory = remember_run(session.memory, entry)
             self._archive_run(session, entry)
         self._publish(candidate, event_type, data)
 
@@ -1255,22 +1813,7 @@ class Controller:
         ):
             run = snapshot.runs[0]
             ordinal = snapshot.archived_runs + 1
-            messages = tuple(
-                item for item in snapshot.messages if item.run_id == run.run_id
-            )
-            tools = tuple(item for item in snapshot.tools if item.run_id == run.run_id)
-            steering = tuple(
-                item for item in snapshot.steering if item.run_id == run.run_id
-            )
-            archived.append(
-                w.ArchivedRun(
-                    ordinal=ordinal,
-                    run=run,
-                    messages=messages,
-                    tools=tools,
-                    steering=steering,
-                )
-            )
+            archived.append(recent_run(snapshot, ordinal))
             remaining_messages = tuple(
                 item for item in snapshot.messages if item.run_id != run.run_id
             )
@@ -1382,179 +1925,30 @@ class Controller:
             self._commit(
                 session,
                 msgspec.structs.replace(
-                    session.snapshot, messages=_messages_with(session.snapshot, view)
+                    session.snapshot, messages=messages_with(session.snapshot, view)
                 ),
                 "message/part_started",
                 w.EventData(message_id=event.message_id, part=part),
             )
         elif isinstance(event, MessageTextDelta):
-            view = next(m for m in old.messages if m.message_id == event.message_id)
-            streamed_part = view.parts[0]
-            if (
-                view.status != "streaming"
-                or not isinstance(streamed_part, w.TextPart)
-                or len(streamed_part.text.encode("utf-8")) != event.offset_utf8
-            ):
-                raise RuntimeError("Invalid streamed text identity or offset")
-            part = msgspec.structs.replace(
-                streamed_part, text=streamed_part.text + event.text
-            )
-            view = msgspec.structs.replace(view, parts=(part,))
-            self._commit(
-                session,
-                msgspec.structs.replace(
-                    old,
-                    messages=_messages_with(old, view),
-                ),
-                "message/text_delta",
-                w.EventData(
-                    message_id=view.message_id,
-                    part_id=part.part_id,
-                    offset_utf8=event.offset_utf8,
-                    text=event.text,
-                ),
-            )
+            candidate, data = text_delta(old, event)
+            self._commit(session, candidate, "message/text_delta", data)
         elif isinstance(event, MessageAdded):
-            message = event.message
-            parts: list[w.TextPart | w.ToolPart] = []
-            if message.content:
-                parts.append(
-                    w.TextPart(
-                        part_id=message.message_id + ":text", text=message.content
-                    )
-                )
-            tools = list(old.tools)
-            for call in message.tool_calls:
-                key = event.run_id + ":" + call.call_id
-                parts.append(w.ToolPart(part_id=key + ":ref", tool_call_id=key))
-                tools.append(
-                    w.ToolView(
-                        tool_call_id=key,
-                        run_id=event.run_id,
-                        message_id=message.message_id,
-                        name=call.name,
-                        status="queued",
-                        arguments_json=call.arguments_json,
-                    )
-                )
-            view = w.MessageView(
-                message_id=message.message_id,
-                run_id=event.run_id,
-                role="assistant",
-                parts=tuple(parts),
-            )
-            tool_views: tuple[w.ToolView, ...] = tuple(tools)
-            self._commit(
-                session,
-                msgspec.structs.replace(
-                    old,
-                    messages=_messages_with(old, view),
-                    tools=tool_views,
-                ),
-                "message/finished",
-                w.EventData(message=view),
-            )
+            candidate, data = assistant_message(old, event)
+            self._commit(session, candidate, "message/finished", data)
         elif isinstance(event, (ToolStarted, ToolFinished)):
-            key = (
-                event.run_id
-                + ":"
-                + (
-                    event.call.call_id
-                    if isinstance(event, ToolStarted)
-                    else event.result.call_id
-                )
-            )
-            tool = next(t for t in old.tools if t.tool_call_id == key)
-            if isinstance(event, ToolStarted):
-                tool = msgspec.structs.replace(tool, status="running")
-            else:
-                output = event.result
-                tool = msgspec.structs.replace(
-                    tool,
-                    status="failed" if output.is_error else "succeeded",
-                    output=w.TextOutput(text=output.content),
-                    error=w.Failure(kind="tool_error", message=output.content)
-                    if output.is_error
-                    else None,
-                )
-            replacements: tuple[w.ToolView, ...] = tuple(
-                tool if t.tool_call_id == key else t for t in old.tools
-            )
-            candidate = msgspec.structs.replace(old, tools=replacements)
-            if (
-                tool.name == "update_plan"
-                and tool.status == "succeeded"
-                and tool.output
-            ):
-                todos = msgspec.json.decode(tool.output.text, type=tuple[w.Todo, ...])
-                updated_run = msgspec.structs.replace(old.runs[-1], todos=todos)
-                candidate = msgspec.structs.replace(
-                    candidate, runs=old.runs[:-1] + (updated_run,)
-                )
-            self._commit(session, candidate, "tool/updated", w.EventData(tool=tool))
+            candidate, data = tool_update(old, event)
+            self._commit(session, candidate, "tool/updated", data)
         elif isinstance(event, RunFinished):
             self._finished(session, event)
 
     def _finished(self, session: Session, event: RunFinished) -> None:
-        if isinstance(event.outcome, ExitSuccess):
-            if event.outcome.value.checkpoint is not None:
-                session.checkpoint = event.outcome.value.checkpoint
-            run = w.RunView(
-                run_id=event.run_id,
-                status="completed",
-                stop_reason="compacted"
-                if event.outcome.value.compact_only
-                else "end_turn",
-                model_requests=event.outcome.value.model_requests,
-                usage=w.UsageView(
-                    input_tokens=event.outcome.value.usage.input_tokens,
-                    output_tokens=event.outcome.value.usage.output_tokens,
-                    cache_creation_input_tokens=event.outcome.value.usage.cache_creation_input_tokens,
-                    cache_read_input_tokens=event.outcome.value.usage.cache_read_input_tokens,
-                )
-                if self.provider != "demo"
-                else None,
-            )
-        else:
-            cause = event.outcome.cause
-            if cause.has_interrupts_only:
-                run = w.RunView(
-                    run_id=event.run_id,
-                    status="cancelled",
-                    stop_reason="user_cancelled",
-                )
-            else:
-                reason = "internal_error"
-                details = ""
-                for item in cause.reasons:
-                    if isinstance(item, DieReason) and isinstance(
-                        item.defect, ResourceLimit
-                    ):
-                        reason = "resource_limit"
-                    elif isinstance(item, FailReason):
-                        if isinstance(item.error, ModelError):
-                            reason = "provider_error"
-                        elif isinstance(item.error, RequestLimitReached):
-                            reason = "request_limit"
-                        elif isinstance(item.error, IncompleteResponse):
-                            reason = "incomplete_response"
-                        elif isinstance(item.error, ContextWindowExceeded):
-                            reason = "context_limit"
-                            details = (
-                                f"The required input is estimated at {item.error.estimated_input_tokens:,} tokens "
-                                f"against a budget of {item.error.input_budget_tokens:,}. "
-                                "Increase --context-window or reduce the required context."
-                            )
-                run = w.RunView(
-                    run_id=event.run_id,
-                    status="failed",
-                    stop_reason=reason,
-                    error=w.Failure(
-                        kind=reason,
-                        message=details
-                        or "The run ended with " + reason.replace("_", " "),
-                    ),
-                )
+        if (
+            isinstance(event.outcome, ExitSuccess)
+            and event.outcome.value.checkpoint is not None
+        ):
+            session.install_checkpoint(event.outcome.value.checkpoint)
+        run = _finished_run(event, self.provider)
         old = session.snapshot
         run = msgspec.structs.replace(
             run, plan=old.runs[-1].plan, todos=old.runs[-1].todos
@@ -1623,6 +2017,17 @@ class Controller:
         diff = self.workspace_diff
         if diff is not None:
             self._schedule(lambda: diff.finish(event.run_id))
+        background = self.prepare_background
+        pending = session.background_request
+        session.background_request = None
+        if (
+            background
+            and pending
+            and not candidate.follow_ups
+            and run.status == "completed"
+        ):
+            finished = session.snapshot
+            self._schedule(lambda: background(finished, pending))
         if candidate.follow_ups and not candidate.follow_ups_paused:
             follow_up = candidate.follow_ups[0]
             try:
@@ -1631,9 +2036,10 @@ class Controller:
                     follow_up.text,
                     follow_up.extensions,
                     None,
+                    images=follow_up.images,
                     consume_follow_up=True,
                 )
-            except ResourceLimit:
+            except ResourceLimit, w.ProtocolError:
                 self._commit(
                     session,
                     msgspec.structs.replace(session.snapshot, follow_ups_paused=True),

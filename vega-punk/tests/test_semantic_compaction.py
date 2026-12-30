@@ -4,6 +4,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from eppect import Layer, succeed
+from fixture_model import open_workspace
 from test_session_upgrades import create, snapshot, start, wait_idle
 
 from vega_punk import wire as w
@@ -17,7 +18,6 @@ from vega_punk.domain import (
     ToolCall,
     ToolResult,
 )
-from vega_punk.runtime import open_workspace
 from vega_punk.semantic_compaction import SUMMARY_INSTRUCTIONS
 from vega_punk.services import ModelKey
 from vega_punk.workspace import WorkspacePolicy
@@ -158,11 +158,11 @@ class SemanticCompactionTest(IsolatedAsyncioTestCase):
                 )
 
     async def test_message_fork_preserves_prefix_and_drops_future_trace(self):
-        from vega_punk.demo_model import DemoModel
+        from fixture_model import DemoModel
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=DemoModel(delay=0)),
+            patch("fixture_model.DemoModel", return_value=DemoModel(delay=0)),
         ):
             root = Path(directory)
             (root / "README.md").write_text("Tool evidence")

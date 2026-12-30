@@ -1,6 +1,6 @@
 """Bounded, read-only child runs owned by one parent tool invocation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated
 
 import msgspec
@@ -50,6 +50,15 @@ class Explore:
         return self.usage
 
     @fn
+    def execute_in_run(
+        self, arguments_json: str, run_id: str, call_id: str
+    ) -> Gen[str, ToolError]:
+        guard = self.reads.actions
+        if guard is not None:
+            self.reads = replace(self.reads, actions=guard.child(call_id))
+        return (yield from self.execute(arguments_json))
+
+    @fn
     def execute(self, arguments_json: str) -> Gen[str, ToolError]:
         try:
             raw = arguments_json.encode()
@@ -69,9 +78,20 @@ class Explore:
 
     @fn
     def _child(self, prompt: str) -> Gen[str]:
+        reads = self.reads
+        if reads.actions:
+            reads = replace(
+                reads,
+                actions=replace(
+                    reads.actions,
+                    seen=set(reads.actions.seen),
+                    notes={},
+                    discovered=set(),
+                ),
+            )
         context = (
             Context.make(ModelKey, self.model)
-            .add(ToolsKey, self.reads)
+            .add(ToolsKey, reads)
             .add(EventsKey, _QuietEvents())
         )
         request = RunRequest(
@@ -82,6 +102,7 @@ class Explore:
             max_model_requests=4,
             max_tool_calls_per_reply=4,
             context_window_tokens=self.parent.context_window_tokens,
+            compaction=self.parent.compaction,
             output_reserve_tokens=self.parent.output_reserve_tokens,
         )
         result = yield from provide_context(context)(run_agent(request)).result()

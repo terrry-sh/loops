@@ -28,10 +28,17 @@ class WorkspacePolicy:
     background_timeout_seconds: float = 3600
     allow_webfetch: bool = False
     extra_tools: frozenset[ExtraToolName] = frozenset()
-    context_window_tokens: int = 32768
+    context_window_tokens: int | None = None
     requests_per_minute: int | None = None
     core_tools: frozenset[str] = CORE_TOOLS
     compaction: CompactionSettings = CompactionSettings()
+    interactive_questions: bool = True
+    trust_project: bool = False
+    ask_each: bool = False
+    reload_tools: Path | None = None
+    edit_ceiling: bool = False
+    fetch_ceiling: bool = False
+    pinned_extras: frozenset[ExtraToolName] = frozenset()
 
     def __post_init__(self) -> None:
         if "bash" not in self.core_tools or not self.core_tools <= CORE_TOOLS:
@@ -40,10 +47,14 @@ class WorkspacePolicy:
             raise ValueError("Requests per minute must be positive")
         if not self.extra_tools.issubset(EXTRA_TOOL_NAMES):
             raise ValueError("Unknown extra tool")
-        if not 4096 <= self.context_window_tokens <= 2_000_000:
+        if (
+            self.context_window_tokens is not None
+            and not 4096 <= self.context_window_tokens <= 2_000_000
+        ):
             raise ValueError("Context window must be between 4096 and 2000000 tokens")
         if (
             self.compaction.reserve_tokens is not None
+            and self.context_window_tokens is not None
             and self.compaction.reserve_tokens >= self.context_window_tokens
         ):
             raise ValueError(

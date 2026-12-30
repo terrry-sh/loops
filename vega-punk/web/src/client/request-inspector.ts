@@ -2,11 +2,11 @@ import {array, record, text} from "./protocol.ts";
 
 
 const labels: Record<string, string> = {
-  workspace: "AGENTS.md", task: "Task instructions", demo: "Demo file selection",
+  workspace: "AGENTS.md", task: "Task instructions",
   history: "Conversation history", compacted_history: "Compacted history",
   steering: "Steering", response: "Assistant response", tool_result: "Tool result",
   anthropic_messages: "Anthropic Messages", chat_completions: "Chat Completions",
-  responses: "Responses", scripted_demo: "Scripted demo",
+  bedrock_converse: "Bedrock Converse", responses: "Responses", embedded: "Embedded model",
 };
 
 export interface Section {
@@ -39,7 +39,7 @@ export function inspect(result: Record<string, unknown>) {
   const prompt = record(result.prompt), sections = array(prompt.sections).map(record);
   const request = result.request === null ? null : record(result.request);
   const format = request?.format ? " · " + (labels[text(request.format)] ?? text(request.format)) : "";
-  body.push(node("p", text(prompt.provider) + " / " + text(prompt.model) + format));
+  body.push(node("p", text(prompt.provider) + " / " + text(prompt.model) + (prompt.reasoning && prompt.reasoning !== "default" ? " · " + text(prompt.reasoning) : "") + format));
 
   const combined = request?.instructions != null ? text(request.instructions) : sections.map(section => text(section.text)).join("");
   const instructions = details("System instructions", node("pre", combined || "No system instructions were set."));

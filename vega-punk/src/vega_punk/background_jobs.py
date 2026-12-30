@@ -124,6 +124,11 @@ class BackgroundJobs:
     def running(self) -> bool:
         return any(not job.task.done() for job in self._jobs.values())
 
+    def running_for(self, run_id: str) -> bool:
+        return any(
+            job.run_id == run_id and not job.task.done() for job in self._jobs.values()
+        )
+
     def start(
         self, run_id: str, runner: RunCommand, arguments: CommandArguments
     ) -> str | ToolError:

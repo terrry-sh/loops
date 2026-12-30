@@ -1,6 +1,7 @@
 """Expose the workspace agent to ACP v1 clients over standard input and output."""
 
 import asyncio
+from base64 import b64decode, b64encode
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import AsyncExitStack, aclosing, contextmanager
 from dataclasses import dataclass, replace
@@ -17,6 +18,10 @@ from anyio.abc import TaskGroup
 
 from vega_punk import wire as w
 from vega_punk.controller import Controller, ResourceLimit
+from vega_punk.domain import ToolCall, ToolError
+from vega_punk.images import MAX_INPUT_BYTES
+from vega_punk.providers import selection_command
+from vega_punk.question import QuestionPrompt
 from vega_punk.runtime import ModelConfig, open_workspace, workspace_state_file
 from vega_punk.session_store import StoreError
 from vega_punk.session_transfer import recent_runs, saved_through
@@ -66,19 +71,31 @@ def _tool_kind(name: str) -> s.ToolKind:
             return "other"
 
 
-def _prompt_text(blocks: Sequence[PromptBlock]) -> str:
+def _prompt_input(blocks: Sequence[PromptBlock]) -> tuple[w.Input, ...]:
     parts: list[str] = []
+    images: list[w.ImageInput] = []
+    remaining = MAX_INPUT_BYTES
     for block in blocks:
         if block.type == "text":
             parts.append(block.text)
+        elif block.type == "image":
+            if len(block.data) > (remaining + 2) // 3 * 4:
+                raise RequestError(-32602, "Image input exceeds 8 MiB")
+            try:
+                data = b64decode(block.data, validate=True)
+            except ValueError as error:
+                raise RequestError(-32602, "Invalid base64 image") from error
+            remaining -= len(data)
+            images.append(w.ImageInput(media_type=block.mime_type, data=data))
         elif block.type == "resource_link":
             parts.append(block.uri)
         elif block.type == "resource" and hasattr(block.resource, "text"):
             resource = cast(s.TextResourceContents, block.resource)
             parts.append(f"{resource.uri}\n{resource.text}")
         else:
-            raise RequestError(-32602, "Expected text or a text resource")
-    return "\n".join(parts)
+            raise RequestError(-32602, "Expected text, an image or a text resource")
+    text = "\n".join(parts)
+    return (*images, w.TextInput(text=text)) if text.strip() else tuple(images)
 
 
 class Transcript:
@@ -187,9 +204,7 @@ class WorkspaceAgent:
         self.tasks = tasks
         self.root = root.resolve(strict=True) if root else None
         self.model_config = model_config
-        # A question pauses Vega until a frontend submits an answer. ACP v1
-        # permission requests cannot carry an arbitrary question and reply.
-        self.policy = replace(policy, core_tools=policy.core_tools - {"question"})
+        self.policy = policy
         self.state_file = state_file
         self.ephemeral = ephemeral
         self.controller: Controller | None = None
@@ -212,6 +227,16 @@ class WorkspaceAgent:
         **kwargs: object,
     ) -> s.InitializeResponse:
         self.initialized = True
+        if not (
+            client_capabilities
+            and client_capabilities.elicitation
+            and client_capabilities.elicitation.form is not None
+        ):
+            self.policy = replace(
+                self.policy,
+                core_tools=self.policy.core_tools - {"question"},
+                interactive_questions=False,
+            )
         self.cursor_support = bool(
             client_capabilities
             and client_capabilities.session
@@ -222,6 +247,9 @@ class WorkspaceAgent:
             agent_info=s.Implementation(name="vega-punk", version=version("vega-punk")),
             agent_capabilities=s.AgentCapabilities(
                 load_session=True,
+                prompt_capabilities=s.PromptCapabilities(
+                    image=True, embedded_context=True
+                ),
                 session_capabilities=s.SessionCapabilities(
                     list=s.SessionListCapabilities(),
                     fork=s.SessionForkCapabilities(),
@@ -254,8 +282,94 @@ class WorkspaceAgent:
                         state_file=state,
                     )
                 )
+                self.controller.editor_question = self._ask
+                self.controller.approve_tool = self._approve
+                self.controller.editor_approval = self._permission
                 self.root = root
             return self.controller
+
+    async def _approve(self, run_id: str, call: ToolCall) -> bool:
+        kind = _tool_kind(call.name)
+        if kind not in ("edit", "execute", "fetch") and not call.name.startswith(
+            "mcp__"
+        ):
+            return True
+        return await self._permission(run_id, call)
+
+    async def _permission(self, run_id: str, call: ToolCall) -> bool:
+        kind = _tool_kind(call.name)
+        session = (
+            self.controller.active_session_for_run(run_id) if self.controller else None
+        )
+        if session is None:
+            return False
+        try:
+            result = await self.client.request_permission(
+                session_id=session,
+                tool_call=s.ToolCallUpdate(
+                    tool_call_id=run_id + ":" + call.call_id,
+                    kind=kind,
+                    title=call.name + " " + call.arguments_json[:1024],
+                    raw_input=call.arguments_json,
+                ),
+                options=[
+                    s.PermissionOption(
+                        option_id="once", name="Allow once", kind="allow_once"
+                    ),
+                    s.PermissionOption(
+                        option_id="deny", name="Decline", kind="reject_once"
+                    ),
+                ],
+            )
+        except Exception:
+            return False
+        return (
+            result.outcome.outcome == "selected" and result.outcome.option_id == "once"
+        )
+
+    async def _ask(
+        self, run_id: str, call_id: str, prompt: QuestionPrompt
+    ) -> str | ToolError:
+        session = (
+            self.controller.active_session_for_run(run_id) if self.controller else None
+        )
+        if session is None:
+            return ToolError("Session is no longer active")
+        suggestions = (
+            "Suggestions: " + ", ".join(prompt.options) if prompt.options else None
+        )
+        try:
+            result = await self.client.create_elicitation(
+                message=prompt.question,
+                mode=s.ElicitationFormSessionMode(
+                    session_id=session,
+                    tool_call_id=run_id + ":" + call_id,
+                    requested_schema=s.ElicitationSchema(
+                        properties={
+                            "answer": s.ElicitationStringPropertySchema(
+                                title="Answer",
+                                description=suggestions,
+                                min_length=1,
+                                max_length=8000,
+                            )
+                        },
+                        required=["answer"],
+                    ),
+                ),
+            )
+        except Exception:
+            return ToolError("The editor could not display this question")
+        if result.action == "accept" and (
+            content := cast(s.AcceptElicitationResponse, result).content
+        ):
+            answer = content.get("answer")
+            if (
+                isinstance(answer, str)
+                and answer.strip()
+                and len(answer.encode()) <= 8000
+            ):
+                return answer
+        return ToolError("The user declined or supplied no valid answer")
 
     async def _connect_tools(
         self, servers: list[s.McpServerStdio] | None
@@ -288,14 +402,45 @@ class WorkspaceAgent:
         controller.session_tools[session_id] = tools.tools if tools else ()
 
     async def _commands(self, session_id: str, controller: Controller) -> None:
-        if controller.provider != "demo":
+        if controller.provider != "embedded":
+            catalog = await controller.reload_config()
             await self.client.session_update(
                 session_id,
                 s.AvailableCommandsUpdate(
                     available_commands=[
                         s.AvailableCommand(
+                            name="commands",
+                            description="List commands, skills and templates",
+                        ),
+                        s.AvailableCommand(
+                            name="reload",
+                            description="Reload workspace settings and extensions",
+                        ),
+                        s.AvailableCommand(
+                            name="skill", description="Activate a skill by name"
+                        ),
+                        s.AvailableCommand(
+                            name="prompt",
+                            description="Expand a prompt template by name",
+                        ),
+                        *(
+                            s.AvailableCommand(
+                                name=item.slash[1:], description=item.description
+                            )
+                            for item in catalog.commands
+                            if " " not in item.slash
+                        ),
+                        s.AvailableCommand(
+                            name="model",
+                            description="Choose PROVIDER MODEL [EFFORT] for this session, including its history",
+                        ),
+                        s.AvailableCommand(
+                            name="reasoning",
+                            description="Set reasoning effort for this session",
+                        ),
+                        s.AvailableCommand(
                             name="compact", description="Summarize conversation history"
-                        )
+                        ),
                     ]
                 ),
             )
@@ -321,7 +466,7 @@ class WorkspaceAgent:
                 continue
             for before in (True, False):
                 cursor_id = f"{entry.ordinal}:{message.message_id}:{int(before)}"
-                if cursor_id in cursors:
+                if not replay and cursor_id in cursors:
                     continue
                 position = "before" if before else "after"
                 anchor = (
@@ -387,13 +532,14 @@ class WorkspaceAgent:
                 ]
             )
 
-    async def load_session(
+    async def _open_existing(
         self,
         cwd: str,
         session_id: str,
-        mcp_servers: list[s.McpServerStdio] | None = None,
-        **kwargs: object,
-    ) -> s.LoadSessionResponse:
+        mcp_servers: list[s.McpServerStdio] | None,
+        *,
+        replay: bool,
+    ) -> None:
         with _workspace_errors():
             controller = await self._workspace(cwd)
             view = await _snapshot(controller, session_id)
@@ -401,22 +547,54 @@ class WorkspaceAgent:
                 raise RequestError(-32600, "Session is busy")
             self.loading.add(session_id)
             try:
-                transcript = Transcript()
-                async for entry in controller.session_history(
-                    view, saved_through(view, None)
-                ):
-                    for update in transcript.updates(
-                        entry.run, entry.messages, entry.tools, replay=True
+                if replay:
+                    transcript = Transcript()
+                    async for entry in controller.session_history(
+                        view, saved_through(view, None)
                     ):
-                        await self.client.session_update(session_id, update)
-                    await self._announce_cursors(session_id, entry, replay=True)
+                        for update in transcript.updates(
+                            entry.run, entry.messages, entry.tools, replay=True
+                        ):
+                            await self.client.session_update(session_id, update)
+                            if update.session_update == "user_message_chunk":
+                                message = next(
+                                    m
+                                    for m in entry.messages
+                                    if m.message_id == update.message_id
+                                )
+                                for ref in message.images:
+                                    image = await controller.image(
+                                        session_id, ref.image_id
+                                    )
+                                    await self.client.session_update(
+                                        session_id,
+                                        s.UserMessageChunk(
+                                            message_id=message.message_id,
+                                            content=s.ImageContentBlock(
+                                                mime_type=image.media_type,
+                                                data=b64encode(image.data).decode(
+                                                    "ascii"
+                                                ),
+                                            ),
+                                        ),
+                                    )
+                        await self._announce_cursors(session_id, entry, replay=True)
                 self._attach(
                     controller, session_id, await self._connect_tools(mcp_servers)
                 )
                 await self._commands(session_id, controller)
             finally:
                 self.loading.remove(session_id)
-            return s.LoadSessionResponse()
+
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[s.McpServerStdio] | None = None,
+        **kwargs: object,
+    ) -> s.LoadSessionResponse:
+        await self._open_existing(cwd, session_id, mcp_servers, replay=True)
+        return s.LoadSessionResponse()
 
     async def resume_session(
         self,
@@ -425,20 +603,8 @@ class WorkspaceAgent:
         mcp_servers: list[s.McpServerStdio] | None = None,
         **kwargs: object,
     ) -> s.ResumeSessionResponse:
-        with _workspace_errors():
-            controller = await self._workspace(cwd)
-            await _snapshot(controller, session_id)
-            if session_id in self.turns or session_id in self.loading:
-                raise RequestError(-32600, "Session is busy")
-            self.loading.add(session_id)
-            try:
-                self._attach(
-                    controller, session_id, await self._connect_tools(mcp_servers)
-                )
-                await self._commands(session_id, controller)
-            finally:
-                self.loading.remove(session_id)
-            return s.ResumeSessionResponse()
+        await self._open_existing(cwd, session_id, mcp_servers, replay=False)
+        return s.ResumeSessionResponse()
 
     async def fork_session(
         self,
@@ -486,19 +652,67 @@ class WorkspaceAgent:
             raise RequestError(-32002, "Unknown session")
         if session_id in self.turns or session_id in self.loading:
             raise RequestError(-32600, "Session is busy")
-        text = _prompt_text(prompt)
+        inputs = _prompt_input(prompt)
         turn = Turn()
         self.turns[session_id] = turn
         try:
             with _workspace_errors():
                 view = await _snapshot(controller, session_id)
+                if (
+                    controller.pool
+                    and len(inputs) == 1
+                    and isinstance(inputs[0], w.TextInput)
+                ):
+                    parts = inputs[0].text.split()
+                    if parts in (["/commands"], ["/reload"]):
+                        await self._commands(session_id, controller)
+                        assert controller.extensions
+                        catalog = controller.extensions.snapshot().catalog
+                        lines = [
+                            f"{c.slash}  {c.description}" for c in catalog.commands
+                        ]
+                        lines.append("Tools · " + ", ".join(catalog.tools))
+                        if catalog.warning:
+                            lines.append(catalog.warning)
+                        await self.client.session_update(
+                            session_id,
+                            s.AgentMessageChunk(
+                                content=s.TextContentBlock(text="\n".join(lines))
+                            ),
+                        )
+                        return s.PromptResponse(stop_reason="end_turn")
+                    if parts[:1] in (["/model"], ["/reasoning"]):
+                        choice = view.selection or controller.pool.default
+                        if parts != ["/model"]:
+                            try:
+                                choice = selection_command(parts, choice)
+                            except ValueError as error:
+                                raise RequestError(-32602, str(error)) from error
+                            await controller.mutate(
+                                w.SelectModel(
+                                    server_instance_id=controller.instance_id,
+                                    mutation_id=uuid4().hex,
+                                    session_id=session_id,
+                                    expected_seq=view.seq,
+                                    selection=choice,
+                                )
+                            )
+                        await self.client.session_update(
+                            session_id,
+                            s.AgentMessageChunk(
+                                content=s.TextContentBlock(
+                                    text=f"{choice.provider} / {choice.model or 'choose a model with /model PROVIDER MODEL'} · reasoning {choice.reasoning}"
+                                )
+                            ),
+                        )
+                        return s.PromptResponse(stop_reason="end_turn")
                 started = await controller.mutate(
                     w.Start(
                         server_instance_id=controller.instance_id,
                         mutation_id=uuid4().hex,
                         session_id=session_id,
                         expected_seq=view.seq,
-                        input=(w.TextInput(text=text),),
+                        input=inputs,
                     )
                 )
                 assert isinstance(started, w.Accepted)

@@ -8,11 +8,11 @@ from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 
 from eppect import run_value_async, succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.cli import main
 from vega_punk.domain import ModelReply, ModelRequest, ToolCall, ToolResult
-from vega_punk.runtime import open_workspace
 from vega_punk.workspace import WorkspacePolicy, workspace_tools
 
 
@@ -40,7 +40,7 @@ class BashTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             (root / "src").mkdir()

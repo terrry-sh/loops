@@ -8,15 +8,14 @@ from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
+from fixture_model import DemoModel, open_workspace
 from msgspec.structs import replace
-from textual.driver import Driver
+from terminal_driver import terminal
 
 from vega_punk import wire as w
 from vega_punk.cli import main
 from vega_punk.controller import Controller
-from vega_punk.demo_model import DemoModel
 from vega_punk.rex import Resume, Rex, Status, run_status, trust_rule
-from vega_punk.runtime import open_workspace
 from vega_punk.tui import TerminalApp, run_terminal
 
 
@@ -162,7 +161,10 @@ class RexStatusTest(IsolatedAsyncioTestCase):
                     workspace_id="workspace",
                 )
             )
-        with self.assertRaisesRegex(ValueError, "unavailable"):
+        with (
+            patch("vega_punk.tui.open_workspace", open_workspace),
+            self.assertRaisesRegex(ValueError, "unavailable"),
+        ):
             await run_terminal(root, state_file=db, session_id="0" * 32)
 
     async def test_aggregation_changes_and_cancellation(self):
@@ -213,7 +215,7 @@ class RexStatusTest(IsolatedAsyncioTestCase):
     async def test_saved_tui_question_selection_and_quit(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(
-            patch("vega_punk.runtime.DemoModel", return_value=DemoModel(delay=0))
+            patch("fixture_model.DemoModel", return_value=DemoModel(delay=0))
         )
         token = secrets.token_urlsafe(16)
         rex = Rex(Resume(token, root, root / "vega-punk"))
@@ -233,7 +235,7 @@ class RexStatusTest(IsolatedAsyncioTestCase):
                     first = created.session_id
             app = TerminalApp(controller, rex=rex, session_id=first)
             with patch.object(app, "_write_terminal", frames.append):
-                async with app.run_test(size=(110, 38)) as pilot:
+                async with terminal(app, size=(110, 38)) as pilot:
                     self.assertEqual(app.session_id, first)
                     started = await controller.mutate(
                         w.Start(
@@ -243,7 +245,7 @@ class RexStatusTest(IsolatedAsyncioTestCase):
                             expected_seq=0,
                             input=(w.TextInput(text="private prompt"),),
                             extensions=w.Extensions(
-                                demo=w.DemoOptions(ask_question=True)
+                                run=w.RunOptions(instructions="vega-demo-input")
                             ),
                         )
                     )
@@ -260,8 +262,8 @@ class RexStatusTest(IsolatedAsyncioTestCase):
                                 input=(w.TextInput(text="private follow-up"),),
                             )
                         )
-                        app._answer.load_text("private reply")
-                        await app.action_send()
+                        await pilot.paste("private reply")
+                        await pilot.press("ctrl+s")
                         while Status("done").frame() not in frames:
                             await pilot.pause(0.05)
                     completed = next(
@@ -274,14 +276,15 @@ class RexStatusTest(IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(frames.count(Status("done").frame()), 1)
                     await pilot.pause()
-                    await pilot.click("#saved-runs")
-                    await pilot.click("#fork-selected")
+                    await pilot.press("ctrl+r")
+                    await pilot.press("enter")
+                    await pilot.select("Fork")
                     await pilot.pause()
                     fork = app.session_id
                     self.assertNotEqual(fork, first)
                     await app.action_new_session()
                     selected = app.session_id
-                    app.post_message(Driver.SignalResume())
+                    await pilot.press("ctrl+l")
                     await pilot.pause()
                     await pilot.press("ctrl+q")
             self.assertIsNone(controller.on_run_update)

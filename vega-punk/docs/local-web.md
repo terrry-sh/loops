@@ -45,7 +45,7 @@ restores open tabs and the selection. Unsent drafts stay in memory per session
 until you reload. Press **Ctrl+K** or **Cmd+K** to find a command or session.
 
 Press **Enter**, **Ctrl+Enter** or **Cmd+Enter** to send and **Shift+Enter** for a
-newline. Use **+** for instructions and demo file selection. Select **Build** to
+newline. Use **+** for task instructions. Select **Build** to
 switch to **Plan** for a read-only task. While a task runs, sending steers that
 run. Use **Alt+Enter** to queue a separate task with the selected mode.
 
@@ -69,23 +69,24 @@ the session list after any outcome. It never retries deletion automatically. If
 reconciliation fails, task input stays disabled until reconnect. Deleting the
 last session clears the transcript; choose New session explicitly to continue.
 
-The **scripted demo** runs locally. Enable `read_file` or `read` to show
-the file selected under Task context (README.md by default). With
-`question` enabled, **Try a watch
-question** starts a separate scripted task that asks a two-choice question and
-waits for a reply, useful for checking the [iPhone and Garmin setup](companion-setup.md).
-Both paths run without API credentials. For live tasks, use `just serve --provider anthropic --model YOUR_MODEL_ID`
-with `ANTHROPIC_API_KEY`, or `just serve --provider copilot --model YOUR_MODEL_ID`
-with `COPILOT_GITHUB_TOKEN`. See [model setup](../README.md#models-and-tools).
-Live tasks send prompts, history, and tool results to the selected provider.
+Select the model button in the composer to change provider, model ID or
+reasoning effort. See [model setup](../README.md#choose-a-model). Prompts,
+images, history and tool results go to that provider.
 
 ## Protocol implementation
 
-The adapter exposes these text-only protocol endpoints:
+The `vega.images` extension accepts image parts in the input array for
+`run/start`, `run/steer` and `session/follow_ups`, for example
+`{"type":"image","media_type":"image/png","data":"<base64>"}`.
+The desktop client can fetch the processed image with an authenticated
+GET to `/v1/images/{session_id}/{image_id}`. Snapshots carry only references
+with dimensions and media type. The companion listener has no image endpoint.
+
+The adapter exposes these protocol endpoints.
 
 - POST `/v1/rpc`: initialize, session/create, session/list, session/attach,
   session/delete, session/status, session/history, session/follow_ups, session/fork,
-  subscription/close, run/start, run/steer, run/answer_question, run/inspect,
+  session/rename, session/summarize_branch, session/rollback, subscription/close, run/start, run/steer, run/answer_question, run/inspect,
   run/changes, run/undo and run/cancel.
 - POST `/v1/session/export` streams a JSONL download for a `session_id`. An
   optional `through` selects the last included finished run by one-based ordinal.
@@ -125,7 +126,20 @@ calls must preserve complete results. Session listings include `forked_from`
 for navigating related sessions. `vega.session_export` advertises the authenticated download
 endpoint. Both features include archived runs.
 
-Send `/compact` as the text of an idle live provider's `run/start` to generate
+`session/rename` accepts the server instance, session and mutation IDs,
+`expected_seq` and a printable `title` up to 60 characters. Subscribers receive
+`session/updated`. `session/summarize_branch` takes `session_id`, `target_id`
+and optional `focus`. The live model returns a draft in `text` with request
+and token counts. This operation can incur charges even if the draft is discarded.
+
+For `session/rollback`, send `session_id`, `server_instance_id`, `expected_seq`
+and an optional one-based `first_run`. Preview the returned prompt and files,
+then repeat with `confirm: true` after user confirmation. Switch to the returned
+session ID. For redo, set `redo: true` on the untouched rewind branch and
+follow the same preview and confirmation process. If the connection drops
+after confirmation, inspect the session list and local files before retrying.
+
+Send `/compact` or `/compact [focus]` as the text of an idle live provider's `run/start` to generate
 and checkpoint a semantic conversation summary. The normal run lifecycle
 reports progress, usage, completion, cancellation and errors.
 
@@ -137,14 +151,18 @@ session snapshot with `question_id`, `run_id`, `tool_call_id`, `question`, and
 run. Reattaching to the same backend shows an unanswered question again.
 Cancelling a run or recovering an interrupted run clears its pending question.
 
-Explicit extensions are advertised: `vega.demo` carries the selected file and
-legacy demo instructions (demo mode only). When `vega.demo_question` is advertised,
-set `extensions["vega.demo"]["ask_question"]` to `true` to run the scripted question
-instead. `vega.run` carries ordinary instructions;
+With `vega.model`, initialization lists `providers` and the launch defaults.
+Send `session/model` with the server instance, mutation and session IDs,
+`expected_seq` and a `selection` such as
+`{"provider":"ollama","model":"local","reasoning":"default"}`.
+An idle session with no queued prompts accepts the change and emits
+`session/updated`. A null snapshot selection uses the launch defaults.
+
+`vega.run` carries task instructions.
 `vega.snapshot_notifications` includes a full authoritative snapshot
 with each event. The client replaces its projection from that snapshot. Individual
 event data still carries run/message/tool updates. Complete text messages are
-supported. Anthropic and GitHub Copilot advertise `text_deltas`.
+supported. Streaming providers advertise `text_deltas`.
 `durable_sessions` identifies a SQLite-backed session. `storage_status` is
 memory, ready, or failed. A failed store makes /healthz return 503
 and stops new work. Streamed messages retain partial text
@@ -163,24 +181,34 @@ and an optional one-based `request_index`. Omit the index for the latest
 recorded request. The response contains the run's instruction sections and
 the selected request's model format, input messages, and available tools.
 
-OpenRPC generation, generated client types, attachments, reasoning blocks,
-approvals, and remote deployment remain follow-up work.
+With `vega.extensions`, send `config/reload` with `{}` to validate settings
+and retrieve the current tool and command catalog. Active runs keep their
+original settings. With `vega.approvals`, a pending question can have
+`approval: true`. Send `run/answer_question` with the usual `server_instance_id`,
+a fresh `mutation_id`, matching `session_id`, `run_id` and `question_id`,
+`approval: true`, and an `answer` of `Allow once` or `Deny`.
+Companion clients cannot grant approval. See the
+[workspace extensions guide](extensions.md) for policy examples.
+
+OpenRPC generation, generated client types, reasoning blocks
+and remote deployment remain follow-up work.
 
 Complete successful runs supply the next turn's bounded model context. Archived
 runs and interrupted work remain available to the reader through the transcript.
 
 ## Ownership, bounds, and access
 
-One Eppect ManagedRuntime owns the agent roots and a scoped HTTP runner.
+The workspace owns an Eppect ManagedRuntime for the agent roots. The server
+owns the HTTP listeners and closes them before releasing the workspace.
 The session coordinator performs admission, deduplication, snapshot replacement,
 and event sequencing on one asyncio-compatible loop. Persistent controllers serialize
 RPC and event transactions, awaiting checkpoint writes in joined workers before
-publishing updates or scheduling actions. In-memory controllers remain synchronous. It never waits
-for a network observer. Cancellation acknowledgement is separate from terminal
+publishing updates or scheduling actions. In-memory controllers apply changes
+synchronously. Both publish without waiting for network observers. Cancellation acknowledgement is separate from terminal
 state, which arrives after owned request/tool cleanup. A pending tool without a
 result becomes unknown on cancellation; it is not automatically replayed.
 
-Initialization advertises limits for 32 subscriptions, 64 KiB requests,
+Initialization advertises limits for 32 subscriptions, 12 MiB desktop requests (64 KiB for companions),
 512 KiB snapshots, and 32 events or 4 MiB per subscriber queue.
 Up to 12 recent runs stay in the live snapshot. Older runs move to the archive.
 Normal snapshot changes reserve terminal-state headroom.
@@ -198,13 +226,25 @@ file tool still assumes trusted local files; root resolution is not an OS sandbo
 
 ## Developing the frontend
 
+The CLI resolves provider settings and tool policy before opening a workspace.
+The worktree lease covers both conversation transfer and the frontend lifetime.
+The web and companion servers share listener startup and cleanup. Each listener
+has its own token, origin checks and route permissions.
+
+The web app handles global shortcuts and supplies commands to the command
+palette. The palette owns filtering and keyboard selection. Branch operations and
+response decoding live in `client/sessions.ts`. The tree indexes sessions by
+parent once per list change, then filters the ordered rows as the user types.
+Undo and redo use the sequence captured when the dialog opens, so a concurrent
+change invalidates confirmation. An undo ordinal belongs only to its dialog.
+
 After setup, run `pnpm --dir vega-punk/web dev` alongside `just serve`. Vite
 rebuilds the static files on edits. Refresh the browser to pick up changes.
 
 From `vega-punk/web`, run `pnpm check`, `pnpm build`, then `pnpm test`.
 Install the test browser once with `pnpm exec playwright install chromium --only-shell`.
 The tests launch the workspace's Python CLI with an isolated temporary
-configuration, offline demo model and ephemeral sessions.
+configuration, test model and ephemeral sessions.
 
 The theme adapts neutral colours and button sizing from
 [OpenCode UI v2.6.7](https://github.com/anomalyco/opencode/tree/v2.6.7/packages/ui).

@@ -1,8 +1,8 @@
 import { Api, RpcError, array, consumeSse, notification, record, snapshot, text } from "../client/protocol";
 import type { Snapshot, Summary } from "../client/protocol";
-import { listSessions, deleteSession } from "../client/sessions";
+import { listSessions, deleteSession, type BranchAction } from "../client/sessions";
 import { restartNotice, storageInfo } from "../client/recovery";
-import { modelInfo, runExtensions, type ModelInfo } from "../client/model";
+import { modelInfo, type ModelInfo } from "../client/model";
 
 export function stored(key: string, value?: string) {
   try {
@@ -18,7 +18,8 @@ function savedTabs(): string[] {
   catch { return []; }
 }
 const initialize = { supported_versions: [1], client: { name: "vega-punk-web", version: "0.2.0" } };
-const blank = () => ({ prompt: "", instructions: "", path: "README.md", plan: false });
+export interface Attachment { name: string; url: string; size: number }
+const blank = () => ({ images: [] as Attachment[], reading: false, prompt: "", instructions: "", plan: false });
 
 class Session {
   api = $state.raw<Api>();
@@ -37,7 +38,29 @@ class Session {
   online = $derived(this.phase === "Connected");
   busy = $state(false);
   ready = $derived(this.online && !this.busy);
+  branchAction = $state<BranchAction>();
   notice = $state("");
+  commands = $state.raw<{slash: string; description: string}[]>([]);
+
+  async reloadConfig(show = true) {
+    const api = this.api;
+    if (!api || !this.has("extensions")) return;
+    try {
+      const data = record(await api.rpc("config/reload", {}));
+      if (this.api !== api) return;
+      this.commands = array(data.commands).map(value => {
+        const item = record(value);
+        return {slash: text(item.slash), description: text(item.description)};
+      });
+      const tools = array(data.tools).map(text);
+      if (this.model) this.model = {...this.model, allowEdits: data.file_edits === true, allowCommands: data.host_commands === true};
+      if (data.warning) this.notice = text(data.warning);
+      else if (show) this.notice = `Reloaded ${this.commands.length} commands and ${tools.length} tools`;
+    } catch (error) {
+      this.commands = [];
+      this.notice = message(error);
+    }
+  }
   error = $state("");
   panel = $state<"Activity" | "Changes" | "History" | "Inspect" | "">("");
   run = $state("");
@@ -92,6 +115,8 @@ class Session {
         this.drafts = {};
       }
       this.notice = restart.message;
+      this.commands = [];
+      void this.reloadConfig(false);
       this.tabs = savedTabs().filter(id => sessions.some(s => s.session_id === id));
       const selected = sessions.find(s => s.session_id === stored("vega-session"));
       const explicitlyClosed = stored("vega-tabs") === "[]" && !stored("vega-session") && !restart.clearSession;
@@ -210,9 +235,13 @@ class Session {
     this.select(id);
   }
 
+  async rename(session_id: string, expected_seq: number, title: string) {
+    return this.mutate("session/rename", { session_id, expected_seq, title });
+  }
+
   async compact() {
     const view = this.current;
-    if (!view || view.active_run_id || this.model?.demo) return;
+    if (!view || view.active_run_id) return;
     await this.mutate("run/start", { session_id: view.session_id, expected_seq: view.seq, input: [{ type: "text", text: "/compact" }] });
   }
 
@@ -236,21 +265,35 @@ class Session {
     } finally { this.busy = false; }
   }
 
-  async submit(kind: "send" | "queue" | "demo") {
+  async submit(kind: "send" | "queue") {
     const view = this.current, draft = this.draft, model = this.model;
     if (!view || !draft || !model || view.question) return;
-    const demo = kind === "demo";
-    const content = demo ? "Test a watch question" : draft.prompt;
-    if (!content.trim()) return;
-    const params = { session_id: view.session_id, input: [{ type: "text", text: content }] };
-    const extensions = demo ? { "vega.demo": { ask_question: true } }
-      : runExtensions(model, draft.instructions, draft.path, draft.plan);
+    const content = draft.prompt;
+    const images = draft.images;
+    if (draft.reading || (!content.trim() && !images.length)) return;
+    const rewind = /^\/undo(?:\s+([0-9]{1,15}))?$/.exec(content.trim());
+    if (kind === "send" && (rewind || ["/tree", "/redo"].includes(content.trim()))) {
+      draft.prompt = "";
+      this.branchAction = rewind
+        ? { kind: "undo", firstRun: rewind[1] ? Number(rewind[1]) : undefined }
+        : { kind: content.trim() === "/tree" ? "tree" : "redo" };
+      return;
+    }
+    const input = [
+      ...images.map(image => ({type: "image", media_type: image.url.slice(5, image.url.indexOf(";")), data: image.url.split(",")[1]})),
+      ...(content.trim() ? [{type: "text", text: content}] : []),
+    ];
+    const params = { session_id: view.session_id, input };
+    const extensions = {"vega.run": {instructions: draft.instructions, plan: draft.plan}};
     const result = kind === "queue"
       ? await this.mutate("session/follow_ups", { ...params, action: "add", run_id: view.active_run_id, extensions })
       : view.active_run_id
         ? await this.mutate("run/steer", { ...params, run_id: view.active_run_id })
         : await this.mutate("run/start", { ...params, expected_seq: view.seq, extensions });
-    if (result && !demo && draft.prompt === content) draft.prompt = "";
+    if (result) {
+      if (draft.prompt === content) draft.prompt = "";
+      if (draft.images === images) draft.images = [];
+    }
   }
 
   async download(through: number) {

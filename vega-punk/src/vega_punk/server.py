@@ -12,12 +12,18 @@ from aiohttp import web
 from vega_punk import wire as w
 from vega_punk.controller import Controller, ResourceLimit
 from vega_punk.file_io import join_owned
+from vega_punk.http_headers import protect_response
 from vega_punk.runtime import ModelConfig, open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
 COMPANION_METHODS = frozenset(
     ("initialize", "session/list", "session/status", "run/answer_question")
 )
+
+
+def _require_version(request: web.Request) -> None:
+    if request.headers.get("Vega-Protocol-Version") != "1":
+        raise web.HTTPBadRequest(text="Vega-Protocol-Version: 1 required")
 
 
 def create_app(
@@ -46,15 +52,14 @@ def create_app(
             ):
                 raise web.HTTPUnauthorized(text="Bearer token required")
         response = await handler(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
-            "base-uri 'none'; form-action 'self'"
+        return protect_response(
+            response,
+            policy=(
+                "default-src 'self'; script-src 'self'; style-src 'self'; "
+                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'self'"
+            ),
         )
-        return response
 
     def rpc_error(
         identity: str | None, code: int, message: str, data: w.Failure | None = None
@@ -86,13 +91,25 @@ def create_app(
             return rpc_error(None, -32600, "Object params required")
         if companion and command.method not in COMPANION_METHODS:
             return rpc_error(command.id, -32601, "Method unavailable to companions")
-        if (
-            command.method != "initialize"
-            and request.headers.get("Vega-Protocol-Version") != "1"
-        ):
-            raise web.HTTPBadRequest(text="Vega-Protocol-Version: 1 required")
+        if command.method != "initialize":
+            _require_version(request)
         try:
+            if (
+                companion
+                and command.method == "run/answer_question"
+                and w.decode_params(command.params, w.AnswerQuestion).approval
+            ):
+                return rpc_error(
+                    command.id, -32601, "Approvals require a desktop client"
+                )
             result = await controller.dispatch(command)
+            if (
+                companion
+                and isinstance(result, w.SessionStatus)
+                and result.question
+                and result.question.approval
+            ):
+                result = msgspec.structs.replace(result, question=None)
         except w.ProtocolError as error:
             return rpc_error(
                 command.id,
@@ -113,8 +130,7 @@ def create_app(
         )
 
     async def stream(request: web.Request) -> web.StreamResponse:
-        if request.headers.get("Vega-Protocol-Version") != "1":
-            raise web.HTTPBadRequest(text="Vega-Protocol-Version: 1 required")
+        _require_version(request)
         identity = request.match_info["identity"]
         subscription = controller.subscriptions.get(identity)
         if subscription is None:
@@ -166,8 +182,7 @@ def create_app(
         )
 
     async def export(request: web.Request) -> web.StreamResponse:
-        if request.headers.get("Vega-Protocol-Version") != "1":
-            raise web.HTTPBadRequest(text="Vega-Protocol-Version: 1 required")
+        _require_version(request)
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         try:
@@ -207,6 +222,20 @@ def create_app(
             await response.write_eof()
             return response
 
+    async def image(request: web.Request) -> web.Response:
+        _require_version(request)
+        try:
+            value = await controller.image(
+                request.match_info["session"], request.match_info["image"]
+            )
+        except w.ProtocolError:
+            raise web.HTTPNotFound() from None
+        return web.Response(
+            body=value.data,
+            content_type=value.media_type,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def static(request: web.Request) -> web.StreamResponse:
         relative = request.match_info.get("path", "") or "index.html"
         path = (static_root / relative).resolve()
@@ -217,16 +246,29 @@ def create_app(
     async def shutdown(app: web.Application) -> None:
         controller.close()
 
-    app = web.Application(middlewares=[guard], client_max_size=65536)
+    app = web.Application(
+        middlewares=[guard],
+        client_max_size=65536 if companion else w.Limits().request_bytes,
+    )
     app.router.add_post("/v1/rpc", rpc)
     if not companion:
         app.on_shutdown.append(shutdown)
         app.router.add_get("/healthz", health)
+        app.router.add_get("/v1/images/{session}/{image}", image)
         app.router.add_get("/v1/schema", schema)
         app.router.add_post("/v1/session/export", export)
         app.router.add_get("/v1/subscriptions/{identity}/events", stream)
         app.router.add_get("/{path:.*}", static)
     return app
+
+
+async def _listen(listeners: AsyncExitStack, app: web.Application, port: int) -> None:
+    runner = web.AppRunner(app, shutdown_timeout=2)
+    await runner.setup()
+    listeners.push_async_callback(
+        lambda: join_owned(asyncio.create_task(runner.cleanup()))
+    )
+    await web.TCPSite(runner, "127.0.0.1", port).start()
 
 
 async def serve(
@@ -258,23 +300,13 @@ async def serve(
         AsyncExitStack() as listeners,
     ):
         app = create_app(controller, access_token, static_dir)
-        runner = web.AppRunner(app, shutdown_timeout=2)
-        await runner.setup()
-        listeners.push_async_callback(
-            lambda: join_owned(asyncio.create_task(runner.cleanup()))
-        )
-        await web.TCPSite(runner, "127.0.0.1", port).start()
+        await _listen(listeners, app, port)
         if companion_port is not None:
             companion_token = secrets.token_urlsafe(32)
             companion_app = create_app(
                 controller, companion_token, static_dir, companion=True
             )
-            companion_runner = web.AppRunner(companion_app, shutdown_timeout=2)
-            await companion_runner.setup()
-            listeners.push_async_callback(
-                lambda: join_owned(asyncio.create_task(companion_runner.cleanup()))
-            )
-            await web.TCPSite(companion_runner, "127.0.0.1", companion_port).start()
+            await _listen(listeners, companion_app, companion_port)
             print(
                 f"Companion listener: http://127.0.0.1:{companion_port}\n"
                 f"Companion token: {companion_token}",

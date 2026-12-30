@@ -7,12 +7,12 @@ from unittest.mock import patch
 
 import msgspec
 from eppect import from_awaitable, succeed
-from textual.widgets import Input, Select, TextArea
+from fixture_model import open_workspace
+from terminal_driver import terminal
 
 from vega_punk import wire as w
 from vega_punk.controller import Controller
 from vega_punk.domain import ModelReply, ModelRequest, ToolCall, ToolResult, UserMessage
-from vega_punk.runtime import open_workspace
 from vega_punk.session_transfer import write_export
 from vega_punk.tui import TerminalApp
 from vega_punk.workspace import WorkspacePolicy
@@ -102,17 +102,17 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             async with open_workspace(root) as controller:
                 app = TerminalApp(controller)
-                async with app.run_test(size=(120, 36)) as pilot:
+                async with terminal(app, size=(120, 36)) as pilot:
                     (initial,) = await controller.snapshots()
                     await start(controller, initial.session_id, "First", "first")
                     await pilot.pause(0.25)
-                    app.query_one("#prompt", TextArea).load_text("Second")
-                    await pilot.click("#queue-follow-up")
+                    await pilot.paste("Second")
+                    await pilot.press("alt+enter")
                     queued = await snapshot(controller, initial.session_id)
                     self.assertEqual(
                         [item.text for item in queued.follow_ups], ["Second"]
@@ -120,9 +120,10 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
                     release.set()
                     await wait_idle(controller, initial.session_id, 2)
                     await pilot.pause(0.25)
-                    await pilot.click("#saved-runs")
-                    app.screen.query_one("#saved-run", Select).value = 1
-                    await pilot.click("#fork-selected")
+                    await pilot.press("ctrl+r")
+                    await pilot.press("down")
+                    await pilot.press("enter")
+                    await pilot.select("Fork")
                     await pilot.pause()
                     fork = next(
                         view
@@ -131,11 +132,13 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(app.session_id, fork.session_id)
                     self.assertEqual(len(fork.runs), 1)
-                    await pilot.click("#saved-runs")
-                    await pilot.click("#export-selected")
+                    await pilot.press("ctrl+r")
+                    await pilot.press("enter")
+                    await pilot.select("Export")
                     path = root / "terminal.jsonl"
-                    app.screen.query_one("#export-path", Input).value = str(path)
-                    await pilot.click("#save-export")
+                    await pilot.press("ctrl+u")
+                    await pilot.paste(str(path))
+                    await pilot.press("enter")
                     async with asyncio.timeout(3):
                         while not path.is_file():
                             await pilot.pause(0.02)
@@ -166,7 +169,7 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             async with open_workspace(
@@ -246,7 +249,7 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             database = root / "sessions.sqlite"
@@ -303,7 +306,7 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             database = root / "sessions.sqlite"
@@ -409,7 +412,7 @@ class SessionUpgradesTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             large = "hello from the tool\n" * 700

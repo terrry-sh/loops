@@ -46,15 +46,22 @@ class DemoModel:
 
     @property
     def request_format(self) -> ModelFormat:
-        return "scripted_demo"
+        return "embedded"
 
     @fn
     def generate(self, request: ModelRequest) -> Gen[ModelReply, ModelError]:
         last = request.messages[-1]
         script = request.instructions.partition("\n")[0]
+        if (
+            isinstance(last, UserMessage) and last.content == "Ask a watch question"
+        ) or (isinstance(last, ToolResult) and last.name == "question"):
+            script = DEMO_QUESTION
         available = {tool.name for tool in request.tools}
         reader = "read_file" if "read_file" in available else "read"
-        if script == DEMO_QUESTION:
+        if isinstance(last, UserMessage) and last.images:
+            labels = ", ".join(i.label for i in last.images)
+            reply = ModelReply(f"Received {labels}.")
+        elif script == DEMO_QUESTION:
             reply = (
                 _question_reply(request)
                 if "question" in available
@@ -66,18 +73,12 @@ class DemoModel:
                 if last.is_error
                 else "Here is the file from your workspace."
             )
-            reply = ModelReply(
-                f"{prefix}\n\n{last.content}\n\nThis is a scripted demo result; no language model was called."
-            )
-        elif reader not in available or not script.startswith("vega-demo-file:"):
-            reply = ModelReply(
-                "This offline demo needs a file reader. Enable one in vega-punk config and restart, or choose a live provider."
-            )
+            reply = ModelReply(f"{prefix}\n\n{last.content}")
+        elif reader not in available:
+            reply = ModelReply("File reading is disabled.")
         else:
             assert isinstance(last, UserMessage)
-            # The controller supplies this explicit demo-only instruction. A real
-            # provider will interpret the user's prompt through its own adapter.
-            path = script.removeprefix("vega-demo-file:")
+            path = "README.md"
             arguments: dict[str, str] = {"path": path}
             reply = ModelReply(
                 content="I’ll read the selected workspace file.",
@@ -86,3 +87,11 @@ class DemoModel:
             )
         yield from sleep(self.delay)
         return reply
+
+
+def open_workspace(root, **options):
+    from vega_punk.runtime import open_workspace as workspace
+
+    if options.get("model_config") is None:
+        options["model_override"] = DemoModel()
+    return workspace(root, **options)

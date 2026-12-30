@@ -119,6 +119,15 @@ def stream_reply(
             slot.response = response
             if response.status != 200 or response.content_type != "text/event-stream":
                 status = response.status
+                if status in (400, 413, 422):
+                    from vega_punk.provider_errors import rejected_for_context
+
+                    if await rejected_for_context(response):
+                        response.close()
+                        return ModelError(
+                            f"{provider_name} input exceeded the context limit",
+                            context_overflow=True,
+                        )
                 response.close()
                 return ModelError(
                     f"{provider_name} stream rejected (HTTP {status}); no retry was attempted"

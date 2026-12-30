@@ -7,9 +7,11 @@ import os
 import shutil
 import signal
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import TYPE_CHECKING, Literal, cast
 
 from eppect import fail, from_awaitable
@@ -52,6 +54,7 @@ class CommandArguments:
     cwd: str
     timeout_seconds: float
     background: bool = False
+    stdin: bytes | None = None
 
 
 def _direct_argv(raw_argv: object) -> tuple[str, ...]:
@@ -217,6 +220,9 @@ class RunCommand:
     root: Path
     timeout_seconds: float = 60
     max_output_bytes: int = 16384
+    journal: Callable[[], AbstractAsyncContextManager[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
     _gate: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(1), repr=False, compare=False
     )
@@ -274,6 +280,15 @@ class RunCommand:
             return (yield from fail(ToolError(rendered)))
         return rendered
 
+    async def invoke(
+        self, argv: tuple[str, ...], payload: bytes, seconds: float
+    ) -> CommandResult | ToolError:
+        return await self._run(
+            CommandArguments(
+                argv, ".", min(self.timeout_seconds, seconds), stdin=payload
+            )
+        )
+
     def _resolve_cwd(self, relative: str) -> Path | ToolError:
         try:
             cwd = (self.root / relative).resolve(strict=True)
@@ -311,6 +326,17 @@ class RunCommand:
         *,
         capture: _Capture | None = None,
         stop: asyncio.Event | None = None,
+    ) -> CommandResult | ToolError:
+        async with self.journal() if self.journal else nullcontext():
+            return await self._execute_process(arguments, cwd, remaining, capture, stop)
+
+    async def _execute_process(
+        self,
+        arguments: CommandArguments,
+        cwd: Path,
+        remaining: float,
+        capture: _Capture | None,
+        stop: asyncio.Event | None,
     ) -> CommandResult | ToolError:
         if stop is not None and stop.is_set():
             return CommandResult(None, "stopped", "", "", False)
@@ -360,17 +386,24 @@ class RunCommand:
     async def _spawn(
         self, arguments: CommandArguments, cwd: Path, capture: _Capture
     ) -> None:
-        await asyncio.get_running_loop().subprocess_exec(
-            lambda: capture,
-            *arguments.argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(cwd),
-            env=command_environment(os.environ),
-            start_new_session=True,
-            close_fds=True,
-        )
+        # Use a seekable descriptor so a program that ignores stdin cannot deadlock.
+        with (
+            TemporaryFile() if arguments.stdin is not None else nullcontext() as source
+        ):
+            if source is not None and arguments.stdin is not None:
+                source.write(arguments.stdin)
+                source.seek(0)
+            await asyncio.get_running_loop().subprocess_exec(
+                lambda: capture,
+                *arguments.argv,
+                stdin=source if source is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd),
+                env=command_environment(os.environ),
+                start_new_session=True,
+                close_fds=True,
+            )
 
 
 @dataclass(frozen=True)

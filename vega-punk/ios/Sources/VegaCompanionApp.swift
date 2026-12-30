@@ -260,7 +260,7 @@ private struct SessionView: View {
         } catch VegaError.rejected(let kind, let message) {
             answerMessage = message
             uncertain = nil
-            if ["conflict", "not_found", "instance_changed"].contains(kind ?? "") {
+            if VegaError.invalidatesQuestion(kind) {
                 resolvedID = answer.questionID
             }
         } catch {

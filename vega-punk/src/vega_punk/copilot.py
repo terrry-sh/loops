@@ -12,7 +12,7 @@ import msgspec
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
 
 from vega_punk.anthropic import MAX_BODY, AnthropicConfig, AnthropicModel
-from vega_punk.domain import ModelRequest, ToolResult
+from vega_punk.domain import Effort, ModelRequest, ToolResult, UserMessage
 from vega_punk.services import Model
 from vega_punk.wire import validate_json
 
@@ -27,6 +27,7 @@ class CopilotConfig:
     max_tokens: int = 4096
     timeout_seconds: float = 120
     github_host: str = "github.com"
+    reasoning: Effort = "default"
 
     def __post_init__(self) -> None:
         if not self.model or any(character.isspace() for character in self.model):
@@ -56,6 +57,13 @@ class CopilotConfig:
     def inference_headers(self, request: ModelRequest) -> dict[str, str]:
         return {
             **self.headers(),
+            **(
+                {"Copilot-Vision-Request": "true"}
+                if any(
+                    isinstance(m, UserMessage) and m.images for m in request.messages
+                )
+                else {}
+            ),
             "X-Initiator": "agent"
             if isinstance(request.messages[-1], ToolResult)
             else "user",
@@ -73,7 +81,13 @@ class _CatalogModel(msgspec.Struct, frozen=True):
     capabilities: _Capabilities | None = None
 
 
+class _Limits(msgspec.Struct, frozen=True):
+    max_context_window_tokens: int | None = None
+    max_prompt_tokens: int | None = None
+
+
 class _Capabilities(msgspec.Struct, frozen=True):
+    limits: _Limits | None = None
     type: str | None = None
 
 
@@ -189,13 +203,18 @@ async def _resolve_api_endpoint(session: ClientSession, config: CopilotConfig) -
 
 async def _discover_route(
     session: ClientSession, config: CopilotConfig, api_endpoint: str
-) -> Route:
+) -> tuple[Route, int | None]:
     catalog = await _get_json(
         session, config, f"{api_endpoint}/models", "model catalog", _Catalog
     )
     for model in catalog.data:
         if model.id == config.model:
-            return _route(model)
+            limits = model.capabilities.limits if model.capabilities else None
+            window = limits.max_context_window_tokens if limits else None
+            if limits and limits.max_prompt_tokens:
+                total = limits.max_prompt_tokens + config.max_tokens
+                window = min(window, total) if window else total
+            return _route(model), window
     raise ValueError(
         f"Copilot model {config.model!r} was not found in the account's catalog"
     )
@@ -209,11 +228,15 @@ async def open_copilot_model(config: CopilotConfig) -> AsyncIterator[Model]:
         timeout=ClientTimeout(total=config.timeout_seconds),
     ) as session:
         api_endpoint = await _resolve_api_endpoint(session, config)
-        route = await _discover_route(session, config, api_endpoint)
+        route, window = await _discover_route(session, config, api_endpoint)
         endpoint = f"{api_endpoint}{route}"
         if route == "/v1/messages":
             messages_config = AnthropicConfig(
-                config.model, config.token, config.max_tokens, config.timeout_seconds
+                config.model,
+                config.token,
+                config.max_tokens,
+                config.timeout_seconds,
+                config.reasoning,
             )
 
             def headers(request: ModelRequest) -> dict[str, str]:
@@ -222,8 +245,10 @@ async def open_copilot_model(config: CopilotConfig) -> AsyncIterator[Model]:
                     "anthropic-version": "2023-06-01",
                 }
 
-            yield AnthropicModel(session, messages_config, endpoint, "Copilot", headers)
+            yield AnthropicModel(
+                session, messages_config, endpoint, "Copilot", headers, window
+            )
         else:
             from vega_punk.copilot_openai import CopilotOpenAIModel
 
-            yield CopilotOpenAIModel(session, config, endpoint, route)
+            yield CopilotOpenAIModel(session, config, endpoint, route, window)

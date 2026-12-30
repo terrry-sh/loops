@@ -18,9 +18,10 @@ from vega_punk.domain import (
 )
 from vega_punk.effects import Gen, fn
 from vega_punk.explore import Explore
+from vega_punk.extension_tools import Actions, ProcessTool, SkillTool
 from vega_punk.semantic_compaction import LoadedHistory
 from vega_punk.services import AgentRequirements, ModelKey, ToolsKey
-from vega_punk.tools import Tool, ToolRegistry
+from vega_punk.tools import ApproveTool, Tool, ToolRegistry
 
 
 class _Plan(w.Record, frozen=True, kw_only=True):
@@ -63,6 +64,8 @@ def workspace_agent(
     checkpoints: Checkpoints | None = None,
     session_id: str = "",
     session_tools: tuple[Tool, ...] = (),
+    approve: ApproveTool | None = None,
+    actions: Actions | None = None,
     run_id: str,
     take_steering: TakeSteering,
     prepare: Effect[None] | None,
@@ -87,6 +90,23 @@ def workspace_agent(
         )
     if session_tools and not plan:
         registry = replace(registry, extra_tools=registry.extra_tools + session_tools)
+    if actions:
+        extras = list(registry.extra_tools)
+        skills = {
+            item.name: item
+            for item in actions.config.entries.values()
+            if item.kind == "skill"
+        }
+        if skills:
+            extras.append(SkillTool(skills))
+        if actions.runner is not None and not plan:
+            extras.extend(
+                ProcessTool(name, spec, actions.runner)
+                for name, spec in actions.config.custom.items()
+            )
+        registry = replace(registry, extra_tools=tuple(extras), actions=actions)
+    else:
+        registry = replace(registry, approve=approve)
     child_usage = None
     if allow_explore:
         reads = ToolRegistry(
@@ -96,6 +116,8 @@ def workspace_agent(
                 if t.definition.name in registry.parallel_reads
             ),
             parallel_reads=registry.parallel_reads,
+            actions=actions,
+            approve=registry.approve,
         )
         explorer = Explore((yield from ModelKey.read()), reads, request)
         registry = replace(registry, extra_tools=(*registry.extra_tools, explorer))
@@ -106,6 +128,7 @@ def workspace_agent(
         take_steering=take_steering,
         prepare=prepare,
         additional_usage=child_usage,
+        actions=actions,
         load_history=load_history,
     )
     scoped: Effect[RunResult, RunError, AgentRequirements] = provide_service(

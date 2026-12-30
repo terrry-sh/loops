@@ -9,11 +9,19 @@ from eppect import Effect, from_awaitable
 
 from vega_punk import wire as w
 from vega_punk.agent import SteeringBoundary
-from vega_punk.controller import Controller, MutationParams, MutationResult, Session
+from vega_punk.controller import (
+    Controller,
+    MutationParams,
+    MutationResult,
+    Session,
+    prepare_images,
+)
 from vega_punk.conversation_context import transcript_history
 from vega_punk.domain import Provider, UserMessage
 from vega_punk.file_io import join_owned
+from vega_punk.images import PromptImage
 from vega_punk.run_inspection import inspect_run
+from vega_punk.semantic_compaction import Compacted
 from vega_punk.services import (
     AgentEvent,
     MessageAdded,
@@ -44,8 +52,8 @@ class DurableController(Controller):
         workspace_label: str,
         store: SessionStore,
         *,
-        model: str = "scripted-demo",
-        provider: Provider = "demo",
+        model: str = "embedded",
+        provider: Provider = "embedded",
         policy: WorkspacePolicy = WorkspacePolicy(),
         project_instructions: str = "",
     ) -> None:
@@ -72,8 +80,8 @@ class DurableController(Controller):
         workspace_label: str,
         store: SessionStore,
         *,
-        model: str = "scripted-demo",
-        provider: Provider = "demo",
+        model: str = "embedded",
+        provider: Provider = "embedded",
         policy: WorkspacePolicy = WorkspacePolicy(),
         project_instructions: str = "",
     ) -> DurableController:
@@ -93,11 +101,24 @@ class DurableController(Controller):
         )
         controller.sessions = {
             record.snapshot.session_id: Session(
-                record.snapshot, record.memory, checkpoint=record.checkpoint
+                record.snapshot,
+                record.memory,
+                checkpoint=record.checkpoint,
+                earlier_checkpoints=record.earlier_checkpoints,
             )
             for record in recovered
         }
+        for key, session in controller.sessions.items():
+            for item in session.snapshot.follow_ups:
+                for ref in item.images:
+                    session.images[ref.image_id] = await store.image(key, ref.image_id)
         return controller
+
+    async def image(self, session_id: str, image_id: str) -> PromptImage:
+        try:
+            return await self.store.image(session_id, image_id)
+        except StoreError as error:
+            raise w.ProtocolError("not_found", str(error)) from error
 
     def handle(self, request: w.RpcRequest) -> w.RpcResult:
         raise RuntimeError("Use await dispatch for a persistent controller")
@@ -107,6 +128,8 @@ class DurableController(Controller):
         return await join_owned(asyncio.create_task(self._request(request)))
 
     async def mutate(self, params: MutationParams) -> MutationResult:
+        await self.prepare_model(params)
+        await prepare_images(params)
         if isinstance(params, w.ForkSession):
             return await join_owned(asyncio.create_task(self._fork_mutation(params)))
         return await join_owned(
@@ -134,10 +157,10 @@ class DurableController(Controller):
 
     async def run_inspection(self, params: w.InspectRun) -> w.RunInspection:
         return inspect_run(
-            params, await self._load_trace(params.session_id, params.run_id)
+            params, await self.load_trace(params.session_id, params.run_id)
         )
 
-    async def _load_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
+    async def load_trace(self, session_id: str, run_id: str) -> w.RunTrace | None:
         async with self._transactions:
             self._session(session_id)
             try:
@@ -145,12 +168,61 @@ class DurableController(Controller):
             except StoreError as error:
                 raise w.ProtocolError("storage_unavailable", str(error)) from error
 
+    async def _rollback(self, params: w.Rollback) -> w.RollbackResult:
+        async with self._transactions:
+            return await super()._rollback(params)
+
+    async def _rewind_archive(
+        self, source: w.Snapshot, first: int
+    ) -> dict[int, w.ArchivedRun]:
+        return await self._fork_archive(source, first, source.archived_runs)
+
+    async def _fork_archive(
+        self, source: w.Snapshot, boundary: int, last: int
+    ) -> dict[int, w.ArchivedRun]:
+        """Rewind needs the subsequent archived runs as well as the fork prefix."""
+        if boundary > source.archived_runs:
+            return {}
+        prefix = fork_prefix(source, boundary)
+        needed = archive_sample(prefix) + tuple(range(prefix + 1, last + 1))
+        try:
+            return await self.store.archived_entries(source.session_id, needed)
+        except StoreError as error:
+            raise w.ProtocolError("storage_unavailable", str(error)) from error
+
+    async def _save_rewind(
+        self, params: w.ForkSession, archived: dict[int, w.ArchivedRun]
+    ) -> w.Created:
+        return await self._transaction(
+            lambda: self._fork_session(params, archived, rewind=True), checkpoint=True
+        )
+
     async def changes(self, params: w.Changes) -> w.Review:
         async with self._transactions:
             return await super().changes(params)
 
+    async def install_background(
+        self,
+        view: w.Snapshot,
+        trace: w.RunTrace,
+        result: Compacted,
+    ) -> None:
+        await self._operate(
+            lambda: self._apply_background(view, trace, result), checkpoint=True
+        )
+
     async def _request(self, request: w.RpcRequest) -> w.RpcResult:
-        if request.method in ("run/changes", "run/undo"):
+        if request.method in (
+            "config/reload",
+            "session/model",
+            "run/start",
+            "run/steer",
+            "session/follow_ups",
+            "run/changes",
+            "run/undo",
+            "session/summarize_branch",
+            "session/rollback",
+        ):
             return await super().dispatch(request)
         if request.method == "session/fork":
             return await self._fork_mutation(
@@ -170,9 +242,7 @@ class DurableController(Controller):
             in (
                 "session/create",
                 "session/delete",
-                "run/start",
-                "run/steer",
-                "session/follow_ups",
+                "session/rename",
                 "run/answer_question",
                 "run/cancel",
             ),
@@ -194,19 +264,7 @@ class DurableController(Controller):
             ):
                 snapshot = self._session(params.session_id).snapshot
                 through = saved_through(snapshot, params.through)
-                if through <= snapshot.archived_runs:
-                    prefix = fork_prefix(snapshot, through)
-                    needed = archive_sample(prefix) + tuple(
-                        range(prefix + 1, through + 1)
-                    )
-                    try:
-                        entries = await self.store.archived_entries(
-                            params.session_id, needed
-                        )
-                    except StoreError as error:
-                        raise w.ProtocolError(
-                            "storage_unavailable", str(error)
-                        ) from error
+                entries = await self._fork_archive(snapshot, through, through)
             return await self._transaction(
                 lambda: self._mutate(params, fork_entries=entries), checkpoint=True
             )
@@ -261,6 +319,8 @@ class DurableController(Controller):
             )
 
     async def _event(self, event: AgentEvent) -> None:
+        if isinstance(event, RunFinished):
+            await self.prepare_followup(event)
         async with self._transactions:
             if self.storage_status == "failed":
                 if isinstance(event, ModelStarted):
@@ -337,8 +397,25 @@ class DurableController(Controller):
                     for identity, session in self.sessions.items()
                 )
                 await self.store.save(
-                    records, self._archives, self._traces, self._forks
+                    records,
+                    self._archives,
+                    self._traces,
+                    self._forks,
+                    {k: s.images for k, s in self.sessions.items() if s.images},
                 )
+                # Only pending inputs need synchronous access at a run boundary.
+                for session in self.sessions.values():
+                    if session.images:
+                        view = session.snapshot
+                        pending: tuple[w.FollowUp | w.SteeringView, ...] = (
+                            *view.follow_ups,
+                            *(s for s in view.steering if s.status == "pending"),
+                        )
+                        session.images = {
+                            ref.image_id: session.images[ref.image_id]
+                            for item in pending
+                            for ref in item.images
+                        }
         except BaseException as error:
             self.sessions = previous_sessions
             self.mutations = previous_mutations
@@ -382,4 +459,5 @@ class DurableController(Controller):
             ),
             memory=session.memory,
             checkpoint=session.checkpoint,
+            earlier_checkpoints=session.earlier_checkpoints,
         )

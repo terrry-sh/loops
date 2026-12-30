@@ -9,12 +9,12 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
 from eppect import succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.cli import main
 from vega_punk.controller import Controller
 from vega_punk.domain import ModelReply, ModelRequest, ToolCall, ToolResult, UserMessage
-from vega_punk.runtime import open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
 
@@ -122,7 +122,7 @@ class ExtraToolsTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -204,7 +204,7 @@ class ExtraToolsTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             (root / "notes.txt").write_text(

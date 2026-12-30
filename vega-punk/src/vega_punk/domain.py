@@ -3,11 +3,50 @@
 from dataclasses import dataclass
 from typing import Literal
 
-type Provider = Literal["demo", "anthropic", "copilot"]
+from vega_punk.images import PromptImage
+
+type LiveProvider = Literal[
+    "anthropic",
+    "copilot",
+    "openai",
+    "gemini",
+    "bedrock",
+    "openrouter",
+    "ollama",
+    "custom",
+]
+type Provider = LiveProvider | Literal["embedded"]
+type Effort = Literal[
+    "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+]
+PROVIDERS: tuple[LiveProvider, ...] = (
+    "anthropic",
+    "copilot",
+    "openai",
+    "gemini",
+    "bedrock",
+    "openrouter",
+    "ollama",
+    "custom",
+)
+EFFORTS: tuple[Effort, ...] = (
+    "default",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 type ExtraToolName = Literal["diff", "session_search", "explore"]
 EXTRA_TOOL_NAMES: tuple[ExtraToolName, ...] = ("diff", "session_search", "explore")
 type ModelFormat = Literal[
-    "anthropic_messages", "chat_completions", "responses", "scripted_demo"
+    "anthropic_messages",
+    "chat_completions",
+    "responses",
+    "bedrock_converse",
+    "embedded",
 ]
 
 
@@ -16,12 +55,17 @@ class ToolCall:
     call_id: str
     name: str
     arguments_json: str
+    # Provider continuation data stays in the active tool loop only.
+    thought_signature: str | None = None
+    reasoning_details: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class UserMessage:
     message_id: str
     content: str
+    signature: str | None = None
+    images: tuple[PromptImage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +99,8 @@ class ModelRequest:
     instructions: str
     messages: tuple[Message, ...]
     tools: tuple[ToolDefinition, ...]
+    native_compaction: bool = False
+    summary_instructions: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +125,7 @@ class ModelReply:
     tool_calls: tuple[ToolCall, ...] = ()
     finish_reason: Literal["stop", "tool_calls", "length"] = "stop"
     usage: ModelUsage = ModelUsage()
+    signature: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +133,8 @@ class CompactionSettings:
     auto: bool = True
     reserve_tokens: int | None = None
     keep_recent_tokens: int = 15000
+    native: bool = False
+    background: bool = False
 
     def __post_init__(self) -> None:
         if self.reserve_tokens is not None and self.reserve_tokens < 0:
@@ -99,6 +148,9 @@ class CompactionCheckpoint:
     summary: str
     through_message_id: str
     through_ordinal: int | None = None
+    read_files: tuple[str, ...] = ()
+    changed_files: tuple[str, ...] = ()
+    signature: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +165,7 @@ class RunRequest:
     compaction: CompactionSettings | None = None
     checkpoint: CompactionCheckpoint | None = None
     compact_only: bool = False
+    images: tuple[PromptImage, ...] = ()
 
     def __post_init__(self) -> None:
         if self.max_model_requests < 1 or self.max_tool_calls_per_reply < 1:
@@ -159,6 +212,7 @@ class RunResult:
 @dataclass(frozen=True, slots=True)
 class ModelError:
     message: str
+    context_overflow: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,8 +241,14 @@ class ContextWindowExceeded:
     input_budget_tokens: int
 
 
+@dataclass(frozen=True, slots=True)
+class HookError:
+    message: str
+
+
 type RunError = (
-    ModelError
+    HookError
+    | ModelError
     | RequestLimitReached
     | InvalidModelReply
     | IncompleteResponse

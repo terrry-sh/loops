@@ -216,12 +216,12 @@ code.remove { background: #ef485614; color: var(--error); }
 @container (max-width: 540px) {
   .column { padding-inline: 12px; }
   .toolbar { padding-inline: 9px; }
-  .crumb, .crumb + svg, .input-actions button span, .input-actions button[aria-pressed] svg { display: none; }
+  .crumb, .crumb + svg, .input-actions button:not(.model) span, .input-actions button[aria-pressed] svg { display: none; }
   .run-actions { gap: 0; }
   .run-actions button { padding: 4px; }
   .run-actions svg { display: none; }
   .input-actions button { padding: 5px; }
-  .input-actions .model { font-size: 12px; }
+  .input-actions .model { font-size: 12px; max-width: 26vw; }
   .input-actions:has(.stop) .model { display: none; }
   .footnote { margin: 6px 0 0; }
   .empty h1 { font-size: 20px; }

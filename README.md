@@ -16,14 +16,15 @@ a C linker. Launch the terminal frontend from the repository root.
 uv run --locked --package vega-punk vega-punk tui
 ```
 
-The terminal frontend runs the agent in the same Python process. See the
+The Ratatui frontend runs in the same process as the Python agent. Press
+**Ctrl+K** to search actions. See the
 [Vega-punk guide](vega-punk/README.md#terminal-frontend) for shortcuts and session
 persistence.
 
 On macOS and Linux, the CLI starts with Bash as its only agent tool.
 Run `uv run --locked --package vega-punk vega-punk config` to
 [choose tools in your browser](vega-punk/README.md#configure-tools).
-Enable a file reader to try the offline file demo.
+Press **Alt+M** in the terminal to [choose a provider, model and reasoning effort](vega-punk/README.md#choose-a-model).
 
 For the web frontend, also install `just`, Node.js 24, and pnpm 11, then run the
 following commands from the repository root.
@@ -33,8 +34,7 @@ just install-desktop
 just serve
 ```
 
-Open the printed loopback URL and enter the access token. The default demo runs
-without provider credentials. Use `--root` to select a workspace. See the
+Open the printed loopback URL, enter the access token and select **Choose model**. Use `--root` to select a workspace. See the
 [Vega-punk guide](vega-punk/README.md) for live models and tool permissions.
 
 `just install-desktop` also installs the `vega-punk` CLI with `uv tool`. For

@@ -8,11 +8,11 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
 from eppect import from_awaitable, run_value_async, succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.background_jobs import BackgroundJobs
 from vega_punk.domain import ModelReply, ModelRequest, ToolCall, ToolResult, UserMessage
-from vega_punk.runtime import open_workspace
 from vega_punk.workspace import WorkspacePolicy, workspace_tools
 
 
@@ -98,7 +98,7 @@ class BackgroundJobsTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             async with open_workspace(
@@ -280,7 +280,7 @@ class BackgroundJobsTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             async with open_workspace(
@@ -369,7 +369,7 @@ class BackgroundJobsTest(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             async with (

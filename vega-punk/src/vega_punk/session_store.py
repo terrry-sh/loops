@@ -26,6 +26,7 @@ from vega_punk.domain import (
     UserMessage,
 )
 from vega_punk.file_io import run_owned
+from vega_punk.images import PromptImage
 from vega_punk.session_transfer import ForkCopy
 
 MAX_CHECKPOINT_BYTES = 32 * 1024 * 1024
@@ -38,6 +39,16 @@ _RUN_INSPECTION_SCHEMA = """
         PRIMARY KEY (session_id, run_id)
     ) WITHOUT ROWID
     """
+
+
+def image_ids(view: w.Snapshot | w.ArchivedRun) -> set[str]:
+    queued = view.follow_ups if isinstance(view, w.Snapshot) else ()
+    items: tuple[w.MessageView | w.SteeringView | w.FollowUp, ...] = (
+        *view.messages,
+        *view.steering,
+        *queued,
+    )
+    return {ref.image_id for item in items for ref in item.images}
 
 
 class StoreError(Exception):
@@ -65,6 +76,7 @@ class StoreIdentity(Record, frozen=True, kw_only=True, omit_defaults=True):
     provider: Provider
     model: str
     github_host: str | None = None
+    endpoint_id: str | None = None
 
 
 class SavedCall(Record, frozen=True, kw_only=True):
@@ -99,6 +111,7 @@ class SavedSession(Record, frozen=True, kw_only=True):
     history: tuple[SavedMessage, ...]
     memory: str = ""
     checkpoint: CompactionCheckpoint | None = None
+    earlier_checkpoints: tuple[CompactionCheckpoint, ...] = ()
 
 
 class Checkpoint(Record, frozen=True, kw_only=True):
@@ -216,7 +229,7 @@ def validate_session(session: SavedSession) -> None:
             or runs[question.run_id].status != "running"
             or tool is None
             or tool.run_id != question.run_id
-            or tool.name != "question"
+            or (not question.approval and tool.name != "question")
             or tool.status != "running"
             or tool.output is not None
         ):
@@ -258,8 +271,9 @@ def validate_session(session: SavedSession) -> None:
         session.memory and not snapshot.archived_runs
     ):
         raise ValueError("Invalid retained conversation excerpts")
-    checkpoint = session.checkpoint
-    if checkpoint is not None:
+    for checkpoint in (*session.earlier_checkpoints, session.checkpoint):
+        if checkpoint is None:
+            continue
         if not checkpoint.summary.strip() or not checkpoint.through_message_id:
             raise ValueError("Invalid semantic compaction checkpoint")
         ordinal = checkpoint.through_ordinal
@@ -328,6 +342,7 @@ def recover_session(session: SavedSession) -> SavedSession:
         history=session.history,
         memory=session.memory,
         checkpoint=session.checkpoint,
+        earlier_checkpoints=session.earlier_checkpoints,
     )
     validate_session(recovered)
     return recovered
@@ -411,6 +426,22 @@ class SessionStore:
             self._check_identity(
                 msgspec.json.decode(identity_row[0], type=StoreIdentity)
             )
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS compaction_history (
+                    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL, payload BLOB NOT NULL,
+                    PRIMARY KEY(session_id,position)
+                ) WITHOUT ROWID
+            """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS session_image (
+                    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                    image_id TEXT NOT NULL, archived_at INTEGER,
+                    media_type TEXT NOT NULL, width INTEGER NOT NULL,
+                    height INTEGER NOT NULL, data BLOB NOT NULL,
+                    PRIMARY KEY(session_id, image_id)
+                ) WITHOUT ROWID
+            """)
             rows = cast(
                 list[tuple[str, bytes]],
                 database.execute(
@@ -420,6 +451,24 @@ class SessionStore:
             sessions: list[SavedSession] = []
             for session_id, payload in rows:
                 record = msgspec.json.decode(payload, type=SavedSession)
+                earlier = cast(
+                    list[tuple[bytes]],
+                    database.execute(
+                        "SELECT payload FROM compaction_history WHERE session_id=? ORDER BY position",
+                        (session_id,),
+                    ).fetchall(),
+                )
+                if earlier:
+                    history: list[CompactionCheckpoint] = []
+                    for (data,) in earlier:
+                        history.append(
+                            msgspec.json.decode(data, type=CompactionCheckpoint)
+                        )
+                    saved_checkpoints: tuple[CompactionCheckpoint, ...] = tuple(history)
+                    record = msgspec.structs.replace(
+                        record,
+                        earlier_checkpoints=saved_checkpoints,
+                    )
                 last = cast(
                     tuple[int],
                     database.execute(
@@ -454,13 +503,19 @@ class SessionStore:
             raise StoreError("Cannot read a valid session checkpoint") from error
 
     def _check_identity(self, stored: StoreIdentity) -> None:
-        if (stored.workspace_root, stored.provider, stored.github_host) != (
+        if (
+            stored.workspace_root,
+            stored.provider,
+            stored.github_host,
+            stored.endpoint_id,
+        ) != (
             self.identity.workspace_root,
             self.identity.provider,
             self.identity.github_host,
+            self.identity.endpoint_id,
         ):
             raise StoreError(
-                "Checkpoint belongs to a different workspace, provider, or GitHub host"
+                "Checkpoint belongs to a different workspace, provider, endpoint or GitHub host"
             )
 
     def _read_legacy(self) -> tuple[SavedSession, ...] | None:
@@ -557,11 +612,12 @@ class SessionStore:
         archives: dict[str, list[w.ArchivedRun]] | None = None,
         traces: dict[tuple[str, str], w.RunTrace] | None = None,
         forks: dict[str, ForkCopy] | None = None,
+        images: dict[str, dict[str, PromptImage]] | None = None,
     ) -> None:
         async with self._operations:
             await run_owned(
                 lambda _: self._save(
-                    sessions, archives or {}, traces or {}, forks or {}
+                    sessions, archives or {}, traces or {}, forks or {}, images or {}
                 )
             )
 
@@ -571,6 +627,7 @@ class SessionStore:
         archives: dict[str, list[w.ArchivedRun]],
         traces: dict[tuple[str, str], w.RunTrace],
         forks: dict[str, ForkCopy],
+        images: dict[str, dict[str, PromptImage]],
     ) -> None:
         database = self._connection
         if database is None:
@@ -591,7 +648,26 @@ class SessionStore:
                         validate_session(item)
                         database.execute(
                             "INSERT INTO session VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-                            (session_id, msgspec.json.encode(item)),
+                            (
+                                session_id,
+                                msgspec.json.encode(
+                                    msgspec.structs.replace(
+                                        item, earlier_checkpoints=()
+                                    )
+                                ),
+                            ),
+                        )
+                        # Historical checkpoints are append-only. Stream updates to
+                        # the live session should never rewrite every past summary.
+                        offset = len(old.earlier_checkpoints) if old else 0
+                        database.executemany(
+                            "INSERT INTO compaction_history VALUES (?,?,?)",
+                            (
+                                (session_id, index, msgspec.json.encode(checkpoint))
+                                for index, checkpoint in enumerate(
+                                    item.earlier_checkpoints[offset:], offset
+                                )
+                            ),
                         )
                     ordinal = 0 if old is None else old.snapshot.archived_runs
                     copy = forks.get(session_id)
@@ -600,6 +676,15 @@ class SessionStore:
                             raise ValueError("Invalid fork source or destination")
                         self._copy_fork(database, session_id, copy)
                         ordinal = copy.prefix
+                    if item != old:
+                        self._save_images(
+                            database,
+                            item.snapshot,
+                            old,
+                            archives.get(session_id, []),
+                            copy,
+                            images.get(session_id, {}),
+                        )
                     for entry in archives.get(session_id, ()):
                         ordinal += 1
                         if entry.ordinal != ordinal or entry.run.status in (
@@ -660,6 +745,76 @@ class SessionStore:
             "WHERE session_id = ? AND run_id = ?",
             ((session_id, copy.source_id, run_id) for run_id in copy.tail_ids),
         )
+
+    @staticmethod
+    def _save_images(
+        database: sqlite3.Connection,
+        snapshot: w.Snapshot,
+        old: SavedSession | None,
+        archives: list[w.ArchivedRun],
+        copy: ForkCopy | None,
+        images: dict[str, PromptImage],
+    ) -> None:
+        # Snapshots and event frames contain small references only. Keep one
+        # blob per session and record the earliest archive that depends on it.
+        key = snapshot.session_id
+        before = image_ids(old.snapshot) if old else set()
+        current = image_ids(snapshot)
+        if copy:
+            database.execute(
+                "INSERT INTO session_image SELECT ?, image_id, archived_at, media_type, width, height, data FROM session_image "
+                "WHERE session_id=? AND archived_at<=?",
+                (key, copy.source_id, copy.prefix),
+            )
+        for entry in archives:
+            current.update(image_ids(entry))
+        for identity in current - before:
+            if copy:
+                database.execute(
+                    "INSERT OR IGNORE INTO session_image SELECT ?,image_id,NULL,media_type,width,height,data FROM session_image "
+                    "WHERE session_id=? AND image_id=?",
+                    (key, copy.source_id, identity),
+                )
+            else:
+                image = images[identity]
+                database.execute(
+                    "INSERT OR IGNORE INTO session_image VALUES (?,?,NULL,?,?,?,?)",
+                    (
+                        key,
+                        identity,
+                        image.media_type,
+                        image.width,
+                        image.height,
+                        image.data,
+                    ),
+                )
+        for entry in archives:
+            database.executemany(
+                "UPDATE session_image SET archived_at=? WHERE session_id=? AND image_id=? AND archived_at IS NULL",
+                ((entry.ordinal, key, i) for i in image_ids(entry)),
+            )
+        database.executemany(
+            "DELETE FROM session_image WHERE session_id=? AND image_id=? AND archived_at IS NULL",
+            ((key, i) for i in before - current),
+        )
+
+    async def image(self, session_id: str, image_id: str) -> PromptImage:
+        def read() -> PromptImage:
+            if self._connection is None:
+                raise StoreError("Checkpoint store is not open")
+            row = cast(
+                tuple[Literal["image/png", "image/jpeg"], int, int, bytes] | None,
+                self._connection.execute(
+                    "SELECT media_type,width,height,data FROM session_image WHERE session_id=? AND image_id=?",
+                    (session_id, image_id),
+                ).fetchone(),
+            )
+            if row is None:
+                raise StoreError("Image is unavailable")
+            return PromptImage(*row)
+
+        async with self._operations:
+            return await run_owned(lambda _: read())
 
     async def archived_run(self, session_id: str, ordinal: int) -> w.ArchivedRun:
         return (await self.archived_entries(session_id, (ordinal,)))[ordinal]

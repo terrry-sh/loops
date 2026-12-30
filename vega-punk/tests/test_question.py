@@ -7,12 +7,12 @@ from unittest.mock import patch
 import msgspec
 from aiohttp.test_utils import TestClient, TestServer
 from eppect import succeed
-from textual.widgets import Select, TextArea
+from fixture_model import open_workspace
+from terminal_driver import terminal
 
 from vega_punk import wire as w
 from vega_punk.controller import Controller
 from vega_punk.domain import ModelReply, ModelRequest, ToolCall, ToolResult
-from vega_punk.runtime import open_workspace
 from vega_punk.server import create_app
 from vega_punk.tui import TerminalApp
 
@@ -101,7 +101,7 @@ class QuestionTest(IsolatedAsyncioTestCase):
                     )
                 )
                 assert isinstance(created, w.Created)
-                demo = w.Extensions(demo=w.DemoOptions(ask_question=True))
+                demo = w.Extensions(run=w.RunOptions(instructions="vega-demo-input"))
                 await start(controller, created.session_id, demo)
                 pending = await wait_snapshot(controller, pending=True)
                 app = create_app(controller, "phone", Path(directory), companion=True)
@@ -175,7 +175,7 @@ class QuestionTest(IsolatedAsyncioTestCase):
         model = QuestionModel()
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=model),
+            patch("fixture_model.DemoModel", return_value=model),
         ):
             root = Path(directory)
             store = root / "state.sqlite3"
@@ -216,7 +216,7 @@ class QuestionTest(IsolatedAsyncioTestCase):
         model = QuestionModel()
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=model),
+            patch("fixture_model.DemoModel", return_value=model),
         ):
             root = Path(directory)
             store = root / "state.sqlite3"
@@ -255,25 +255,22 @@ class QuestionTest(IsolatedAsyncioTestCase):
     async def test_terminal_can_select_and_submit_a_suggested_answer(self) -> None:
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=QuestionModel()),
+            patch("fixture_model.DemoModel", return_value=QuestionModel()),
         ):
             async with open_workspace(Path(directory)) as controller:
                 app = TerminalApp(controller)
-                async with app.run_test(size=(100, 30)) as pilot:
+                async with terminal(app, size=(100, 30)) as pilot:
                     (view,) = await controller.snapshots()
                     await start(controller, view.session_id)
                     await wait_snapshot(controller, pending=True)
                     await pilot.pause(0.3)
-                    self.assertTrue(app.query_one("#question-panel").display)
-                    app.query_one("#question-options", Select).value = "Terminal"
-                    await pilot.pause()
-                    self.assertEqual(
-                        app.query_one("#question-answer", TextArea).text, "Terminal"
-                    )
-                    await pilot.click("#answer-question")
+                    self.assertIn("Which target?", pilot.screen)
+                    await pilot.press("tab", "tab")
+                    self.assertIn("› Terminal", pilot.screen)
+                    await pilot.press("ctrl+s")
                     finished = await wait_snapshot(controller, pending=False)
                     self.assertEqual(
                         finished.tools[-1].output, w.TextOutput(text="Terminal")
                     )
                     await pilot.pause(0.3)
-                    self.assertFalse(app.query_one("#question-panel").display)
+                    self.assertNotIn("Ctrl+S  answer", pilot.screen)

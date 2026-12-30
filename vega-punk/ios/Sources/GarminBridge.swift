@@ -204,7 +204,7 @@ final class GarminBridge: NSObject, IQAppMessageDelegate, IQDeviceEventDelegate 
                 return ["state": "stale"]
             }
         } catch VegaError.rejected(let kind, _) where
-            ["conflict", "instance_changed", "not_found"].contains(kind ?? "") {
+            VegaError.invalidatesQuestion(kind) {
             return ["state": "stale"]
         } catch {
             return ["state": type == "answer" ? "unconfirmed" : "unavailable"]

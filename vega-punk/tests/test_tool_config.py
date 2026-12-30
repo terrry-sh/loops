@@ -10,6 +10,7 @@ from unittest.mock import patch
 import msgspec
 from aiohttp.test_utils import TestClient, TestServer
 from eppect import succeed
+from fixture_model import open_workspace
 
 from vega_punk import wire as w
 from vega_punk.anthropic import AnthropicConfig, encode_request
@@ -19,7 +20,6 @@ from vega_punk.controller import Controller
 from vega_punk.copilot import CopilotConfig
 from vega_punk.copilot_openai import _chat_payload, _responses_payload
 from vega_punk.domain import ModelReply, ToolCall
-from vega_punk.runtime import open_workspace
 from vega_punk.tool_config import (
     ALL_TOOLS,
     CORE_TOOLS,
@@ -96,7 +96,7 @@ class SettingsServerTest(IsolatedAsyncioTestCase):
 
 @skipUnless(os.name == "posix", "POSIX tools")
 class ConfiguredLaunchTest(TestCase):
-    def test_demo_controls_follow_selected_tools(self):
+    def test_question_controls_follow_selected_tools(self):
         for selection in ({"bash"}, {"bash", "read"}, {"bash", "question"}, CORE_TOOLS):
             policy = WorkspacePolicy(core_tools=frozenset(selection))
             controller = Controller("example", policy=policy)
@@ -105,10 +105,6 @@ class ConfiguredLaunchTest(TestCase):
                     supported_versions=(1,),
                     client=w.ClientInfo(name="test", version="1"),
                 )
-            )
-            self.assertEqual("vega.demo_file" in info.extensions, "read" in selection)
-            self.assertEqual(
-                "vega.demo_question" in info.extensions, "question" in selection
             )
             self.assertEqual(
                 "vega.question" in info.extensions, "question" in selection
@@ -181,7 +177,7 @@ class ToolVisibilityTest(IsolatedAsyncioTestCase):
         )
         with (
             TemporaryDirectory() as directory,
-            patch("vega_punk.runtime.DemoModel", return_value=Model()),
+            patch("fixture_model.DemoModel", return_value=Model()),
         ):
             root = Path(directory)
             async with open_workspace(root, policy=policy) as controller:

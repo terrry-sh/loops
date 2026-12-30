@@ -1,293 +1,62 @@
-"""Terminal frontend for a single in-process Vega-punk workspace."""
+"""In-process terminal frontend. Ratatui owns rendering, editing and terminal I/O."""
 
 import asyncio
-from contextlib import aclosing
-from itertools import chain
+import signal
+import sys
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager, suppress
+from io import BytesIO
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
-from rich.text import Text
-from textual import events, on
-from textual.app import App, ComposeResult
-from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.driver import Driver
-from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Footer, Select, Static, TextArea
+import msgspec
+from PIL import Image, ImageGrab
 
 from vega_punk import wire as w
+from vega_punk._terminal import Document, Editor, Screen, preview
 from vega_punk.controller import (
     Controller,
     MutationParams,
-    MutationResult,
     ResourceLimit,
 )
+from vega_punk.domain import EFFORTS, PROVIDERS
+from vega_punk.images import FORMATS, MAX_IMAGES, MAX_INPUT_BYTES, MAX_PIXELS
+from vega_punk.providers import selection_command
 from vega_punk.rex import Rex
 from vega_punk.runtime import ModelConfig, open_workspace
-from vega_punk.session_transfer import recent_runs, write_export
-from vega_punk.tui_changes import ChangesScreen
-from vega_punk.tui_inspection import RequestInspectorScreen
-from vega_punk.tui_session_actions import (
-    ExportPathScreen,
-    FollowUpAction,
-    FollowUpsScreen,
-    ForkMessageScreen,
-    SavedRunAction,
-    SessionActionsScreen,
-)
+from vega_punk.session_transfer import recent_run, write_export
+from vega_punk.tui_inspection import render_inspection
+from vega_punk.tui_views import Panel, Rows, View, branch_rows, changes, transcript
 from vega_punk.workspace import WorkspacePolicy
 
-# Keep layout whitespace while stripping terminal controls from content.
-_TERMINAL_CONTROLS = {
-    code: None
-    for code in chain(range(0x20), range(0x7F, 0xA0))
-    if code not in (ord("\n"), ord("\t"))
-}
+
+def _read_image(path: str | None) -> w.ImageInput:
+    if path is None:
+        source = ImageGrab.grabclipboard()
+        if not isinstance(source, Image.Image):
+            raise ValueError("Copy a screenshot to the clipboard first.")
+        with source, BytesIO() as output:
+            if source.width * source.height > MAX_PIXELS:
+                raise ValueError("Image exceeds 32 megapixels")
+            source.save(output, "PNG")
+            data = output.getvalue()
+    else:
+        filename = Path(path.strip("'\"")).expanduser()
+        if not filename.is_file():
+            raise ValueError("Choose a regular image file")
+        with filename.open("rb") as stream:
+            data = stream.read(MAX_INPUT_BYTES + 1)
+    if len(data) > MAX_INPUT_BYTES:
+        raise ValueError("Image exceeds 8 MiB")
+    with Image.open(BytesIO(data), formats=tuple(FORMATS.values())) as image:
+        mime = next(m for m, fmt in FORMATS.items() if fmt == image.format)
+    item = w.ImageInput(media_type=mime, data=data)
+    _ = item.image
+    return item
 
 
-def _single_line(text: str) -> str:
-    return " ".join(text.translate(_TERMINAL_CONTROLS).split())
-
-
-def transcript(snapshot: w.Snapshot | w.ArchivedRun | None) -> Text:
-    if snapshot is None or not snapshot.messages:
-        return Text("Your conversation will appear here.", style="dim")
-    body = Text()
-    messages: dict[str, list[w.MessageView]] = {}
-    for message in snapshot.messages:
-        messages.setdefault(message.run_id, []).append(message)
-    steering: dict[str, list[w.SteeringView]] = {}
-    for item in snapshot.steering:
-        steering.setdefault(item.run_id, []).append(item)
-    tools = {tool.tool_call_id: tool for tool in snapshot.tools}
-    runs = snapshot.runs if isinstance(snapshot, w.Snapshot) else (snapshot.run,)
-    for run in runs:
-        for message in messages.get(run.run_id, ()):
-            role = "You" if message.role == "user" else "Vega-punk"
-            if ":job:" in message.message_id:
-                role = "Background job"
-            suffix = "" if message.status == "complete" else f" · {message.status}"
-            body.append(f"{role}{suffix}\n", style="bold cyan")
-            for part in message.parts:
-                if isinstance(part, w.TextPart):
-                    body.append(part.text.translate(_TERMINAL_CONTROLS) + "\n")
-                else:
-                    tool = tools[part.tool_call_id]
-                    body.append(
-                        f"{_single_line(tool.name)} · {tool.status}\n",
-                        style="bold yellow",
-                    )
-                    if tool.output is not None:
-                        body.append(
-                            tool.output.text.translate(_TERMINAL_CONTROLS) + "\n",
-                            style="dim",
-                        )
-            body.append("\n")
-        for item in steering.get(run.run_id, ()):
-            status = (
-                "waiting for next model request"
-                if item.status == "pending"
-                else "not delivered"
-            )
-            body.append(f"Steering · {status}\n", style="bold cyan")
-            body.append(item.text.translate(_TERMINAL_CONTROLS) + "\n\n")
-        if run.plan or run.todos:
-            body.append(
-                "Read-only plan\n" if run.plan else "Checklist\n", style="bold cyan"
-            )
-            for todo in run.todos:
-                mark = {"pending": "○", "in_progress": "◉", "completed": "✓"}[
-                    todo.status
-                ]
-                body.append(f"{mark} {_single_line(todo.text)}\n")
-            body.append("\n")
-        if run.error is not None:
-            body.append(
-                run.error.message.translate(_TERMINAL_CONTROLS) + "\n\n",
-                style="bold red",
-            )
-        elif run.status == "cancelled":
-            body.append("Run cancelled\n\n", style="dim")
-    body.rstrip()
-    return body
-
-
-class ConfirmDelete(ModalScreen[bool]):
-    BINDINGS = [Binding("escape", "dismiss(False)", "Keep session")]
-
-    def __init__(self, title: str) -> None:
-        super().__init__()
-        self.session_title = _single_line(title)
-
-    def compose(self) -> ComposeResult:
-        with Vertical():
-            yield Static(
-                Text(f'Delete session "{self.session_title}" and its transcript?')
-            )
-            with Horizontal():
-                yield Button("Keep session", id="keep")
-                yield Button("Delete", id="confirm", variant="error")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        self.dismiss(event.button.id == "confirm")
-
-
-class SessionHistoryScreen(ModalScreen[SavedRunAction]):
-    BINDINGS = [Binding("escape", "dismiss", "Close history")]
-
-    def __init__(self, controller: Controller, snapshot: w.Snapshot) -> None:
-        super().__init__()
-        self.controller = controller
-        self.session_id = snapshot.session_id
-        self.last = snapshot.archived_runs
-        self.ordinal = self.last
-        self.run_id: str | None = None
-        self.heading = Static("Loading archived conversation…", markup=False)
-        self.body = Static()
-        self.older = Button("Older", id="history-older", disabled=True)
-        self.newer = Button("Newer", id="history-newer", disabled=True)
-        self.inspect = Button("Inspect request", id="inspect-archived", disabled=True)
-        self.fork = Button("Fork", id="fork-archived", disabled=True)
-        self.fork_message = Button(
-            "Fork message", id="fork-message-archived", disabled=True
-        )
-        self.export = Button("Export", id="export-archived", disabled=True)
-
-    def compose(self) -> ComposeResult:
-        with Vertical():
-            yield self.heading
-            with VerticalScroll(id="history-transcript"):
-                yield self.body
-            with Horizontal():
-                yield self.older
-                yield self.newer
-                yield self.inspect
-                yield self.fork
-                yield self.fork_message
-                yield self.export
-                if self.controller.checkpoints:
-                    yield Button("Changes", id="changes-archived")
-                yield Button("Close", id="close-history")
-
-    async def on_mount(self) -> None:
-        await self._show_run(self.ordinal)
-
-    async def _show_run(self, ordinal: int) -> None:
-        try:
-            page = await self.controller.history_page(
-                w.SessionHistory(session_id=self.session_id, before=ordinal + 1)
-            )
-        except w.ProtocolError as error:
-            self.heading.update(_single_line(error.message))
-            return
-        entry = page.entry
-        if entry is None:
-            self.heading.update("No archived runs")
-            return
-        self.ordinal = entry.ordinal
-        self.run_id = entry.run.run_id
-        self.heading.update(
-            f"Archived run {self.ordinal} of {self.last} · {entry.run.status}"
-        )
-        self.body.update(transcript(entry))
-        self.query_one("#history-transcript", VerticalScroll).scroll_home(animate=False)
-        self.older.disabled = page.next_before is None
-        self.newer.disabled = self.ordinal >= self.last
-        self.inspect.disabled = False
-        self.fork.disabled = self.export.disabled = False
-        self.fork_message.disabled = (
-            entry.run.status != "completed" or entry.run.stop_reason == "compacted"
-        )
-
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        if event.button is self.older:
-            await self._show_run(self.ordinal - 1)
-        elif event.button is self.newer:
-            await self._show_run(self.ordinal + 1)
-        elif event.button is self.inspect and self.run_id is not None:
-            await self.app.push_screen(
-                RequestInspectorScreen(
-                    self.controller,
-                    self.session_id,
-                    ((f"Archived run {self.ordinal}", self.run_id),),
-                )
-            )
-        elif event.button in (self.fork, self.export) and self.run_id is not None:
-            self.dismiss(
-                SavedRunAction(
-                    "fork" if event.button is self.fork else "export",
-                    self.session_id,
-                    self.ordinal,
-                )
-            )
-        elif event.button is self.fork_message and self.run_id is not None:
-            self.dismiss(SavedRunAction("fork_message", self.session_id, self.ordinal))
-        elif event.button.id == "changes-archived" and self.run_id:
-            self.dismiss(SavedRunAction("changes", self.session_id, self.ordinal))
-        elif event.button.id == "close-history":
-            self.dismiss()
-
-
-class Prompt(TextArea):
-    def on_paste(self, event: events.Paste) -> None:
-        event.text = (
-            event.text.replace("\r\n", "\n")
-            .replace("\r", "\n")
-            .translate(_TERMINAL_CONTROLS)
-        )
-
-
-class TerminalApp(App[None]):
-    ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [
-        Binding("ctrl+s", "send", "Send"),
-        Binding("alt+enter", "queue_follow_up", "Queue next"),
-        Binding("ctrl+p", "draft_plan", "Draft plan task"),
-        Binding("ctrl+n", "new_session", "New session"),
-        Binding("escape", "cancel_run", "Cancel run"),
-        Binding("ctrl+q", "quit", "Quit"),
-    ]
-    CSS = """
-    Screen { padding: 0 1; }
-    #workspace { height: 1; text-style: bold; color: $accent; }
-    Horizontal { height: auto; }
-    #sessions { width: 1fr; }
-    #session-toolbar Button, SessionHistoryScreen Button { min-width: 8; padding: 0 1; }
-    #transcript { height: 1fr; padding: 1; border: round $primary; }
-    #transcript:focus { border: round $accent; }
-    #status { height: auto; min-height: 1; color: $text-muted; }
-    #prompt { height: 5; width: 1fr; }
-    #send, #queue-follow-up { height: 5; }
-    #queue-status { width: 1fr; height: 1; color: $text-muted; }
-    #follow-up-bar { height: auto; }
-    #question-panel { height: auto; max-height: 12; border: round $accent; padding: 0 1; }
-    #question-text { height: auto; max-height: 4; overflow-y: auto; }
-    #question-options { width: 1fr; }
-    #question-answer { height: 3; width: 1fr; }
-    #answer-question { height: 3; }
-    SessionHistoryScreen { align: center middle; }
-    SessionHistoryScreen > Vertical {
-        width: 90%;
-        max-width: 120;
-        height: 85%;
-        padding: 1 2;
-        border: round $primary;
-        background: $panel;
-    }
-    #history-transcript { height: 1fr; padding: 1 0; }
-    ConfirmDelete { align: center middle; }
-    ConfirmDelete > Vertical {
-        width: 56;
-        max-width: 100%;
-        height: auto;
-        padding: 1 2;
-        border: round $error;
-        background: $panel;
-    }
-    """
-
+class TerminalApp:
     def __init__(
         self,
         controller: Controller,
@@ -295,234 +64,440 @@ class TerminalApp(App[None]):
         rex: Rex | None = None,
         session_id: str | None = None,
     ) -> None:
-        super().__init__()
         self.controller = controller
         self.rex = rex
         self.session_id = session_id
         self._snapshot: w.Snapshot | None = None
-        self._options: tuple[tuple[str, str], ...] = ()
-        self._notice = ""
-        self._sessions = Select[str]([], prompt="Select a session", id="sessions")
-        self._new = Button("New", id="new")
-        self._delete = Button("Delete", id="delete")
-        self._history = Button("History", id="history", disabled=True)
-        self._inspect = Button("Inspect", id="inspect", disabled=True)
-        self._session_actions = Button("Runs", id="saved-runs", disabled=True)
-        self._compact = Button("Compact", id="compact", disabled=True)
-        self._compact.display = controller.provider != "demo"
-        self._body = Static(transcript(None))
-        self._transcript = VerticalScroll(self._body, id="transcript")
-        self._status = Static(id="status", markup=False)
-        self._plan = Checkbox("Plan only", id="plan-only")
-        self._prompt = Prompt(placeholder="Write a prompt", id="prompt")
-        self._send = Button("Send", id="send", variant="primary")
-        self._queue = Button("Queue next", id="queue-follow-up")
-        self._queue.display = False
-        self._queue_status = Static(id="queue-status", markup=False)
-        self._follow_ups = Button("Follow-ups", id="follow-ups")
-        self._follow_up_bar = Horizontal(
-            self._queue_status, self._follow_ups, id="follow-up-bar"
-        )
-        self._follow_up_bar.display = False
+        self._attachments: dict[str, tuple[w.ImageInput, ...]] = {}
+        self._drafts: dict[str, Editor] = {}
+        self._answer = Editor()
         self._question_id: str | None = None
-        self._question_text = Static(id="question-text", markup=False)
-        self._question_options = Select[str](
-            [], prompt="Suggested answers", id="question-options"
-        )
-        self._answer = Prompt(placeholder="Type your answer", id="question-answer")
-        self._answer_button = Button("Answer", id="answer-question", variant="primary")
-        self._question_panel = Vertical(
-            self._question_text,
-            self._question_options,
-            Horizontal(self._answer, self._answer_button),
-            id="question-panel",
-        )
-        self._question_panel.display = False
+        self._option = -1
+        self._plan = False
+        self._expanded = False
+        self._suggestion = 0
+        self._notice = ""
+        self._body = Document()
+        self.panels: list[Panel] = []
+        self.running = True
 
-    def compose(self) -> ComposeResult:
-        backend = self.controller
-        policy = backend.execution_policy.replace("_", " ")
-        if backend.execution_policy == "host_commands" and backend.file_edits:
-            policy += " + edits"
-        storage = "saved sessions" if backend.durable_sessions else "temporary sessions"
-        yield Static(
-            Text(
-                _single_line(
-                    f"Vega-punk · {backend.workspace_label} · {backend.model} · {policy} · {storage}"
-                )
-            ),
-            id="workspace",
-        )
-        with Horizontal(id="session-toolbar"):
-            yield self._sessions
-            yield self._new
-            yield self._history
-            yield self._inspect
-            yield self._session_actions
-            yield self._compact
-            yield self._delete
-        yield self._transcript
-        yield self._follow_up_bar
-        yield self._status
-        yield self._question_panel
-        with Horizontal():
-            yield self._prompt
-            yield self._plan
-            yield self._send
-            yield self._queue
-        yield Footer()
+    @property
+    def prompt(self) -> Editor:
+        key = self.session_id or ""
+        if key not in self._drafts:
+            self._drafts[key] = Editor()
+        return self._drafts[key]
+
+    @property
+    def _images(self) -> tuple[w.ImageInput, ...]:
+        return self._attachments.get(self.session_id or "", ())
 
     def _write_terminal(self, frame: str) -> None:
-        if self._driver is not None:
-            self._driver.write(frame)
+        sys.stderr.write(frame)
+        sys.stderr.flush()
 
-    async def action_quit(self) -> None:
-        if self.rex is not None:
-            self.rex.quit(self._write_terminal)
-        await super().action_quit()
+    @asynccontextmanager
+    async def mounted(self) -> AsyncIterator[None]:
+        worker = None
+        if self.rex:
+            self.controller.on_run_update = self.rex.update
+            worker = asyncio.create_task(self.rex.watch(self._write_terminal))
+        try:
+            await self.refresh()
+            if not self._snapshot:
+                await self.action_new_session()
+            yield
+        finally:
+            if worker:
+                self.controller.on_run_update = None
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
 
-    def on_unmount(self) -> None:
-        if self.rex is not None:
-            self.controller.on_run_update = None
+    async def refresh(self) -> bool:
+        views = await self.controller.snapshots()
+        view = next(
+            (v for v in views if v.session_id == self.session_id),
+            views[-1] if views else None,
+        )
+        if self.controller.storage_status == "failed" and self.rex:
+            self.rex.storage_failed()
+        if view is self._snapshot:
+            return False
+        old = self._snapshot
+        self._snapshot = view
+        self.session_id = view.session_id if view else None
+        switched = self.session_id != (old.session_id if old else None)
+        if switched:
+            self._body = Document()
+            self._suggestion = 0
+            self.panels.clear()
+            if self.rex:
+                self.rex.select(self._write_terminal, self.session_id)
+        q = view.question if view else None
+        qid = q.question_id if q else None
+        if switched or qid != self._question_id:
+            self._answer.load_text("")
+            self._option = 0 if q and q.approval else -1
+            self._question_id = qid
+        self._body.update(
+            transcript(view, self._expanded) if view else [],
+            switched or bool(q and old and not old.question),
+        )
+        return True
 
-    @on(Driver.SignalResume)
+    def frame(self) -> tuple[View, Editor, Document]:
+        c = self.controller
+        s = self._snapshot
+        policy = c.execution_policy.replace("_", " ")
+        if c.execution_policy == "host_commands" and c.file_edits:
+            policy += " + edits"
+        storage = "saved" if c.durable_sessions else "ephemeral"
+        v = View(c.workspace_label, f"{policy}  ·  {storage}", notice=self._notice)
+        if c.storage_status == "failed":
+            v.notice = "Session storage failed. Restart Vega-punk to continue."
+        if self.panels:
+            panel = self.panels[-1]
+            panel.display(v)
+            return v, panel.editor, panel.body
+
+        v.title = s.title if s else "New session"
+        v.model = c.model
+        if c.pool:
+            choice = (s.selection if s else None) or c.pool.default
+            v.model = (
+                f"{choice.model}  ·  {choice.provider}  ·  {choice.reasoning}"
+                if choice.model
+                else "Choose model  Alt+M"
+            )
+        v.mode = "Plan" if self._plan else "Build"
+        v.placeholder = (
+            "Describe a task to plan…"
+            if self._plan
+            else "Ask a question or describe a change…"
+        )
+        v.hints = "Ctrl+K actions|Tab mode|Ctrl+T sessions|Enter newline|Ctrl+Q quit"
+        if not s:
+            v.placeholder = "Ctrl+N to create a session"
+            v.editable = False
+            return v, self.prompt, self._body
+        if s.runs:
+            v.hints = "Ctrl+K actions|Ctrl+F find|↑ prompts|Tab mode|Ctrl+T sessions|Ctrl+Q quit"
+            run = s.runs[-1]
+            v.status = ("Plan  ·  " if run.plan else "") + run.status.capitalize()
+            if run.usage and (run.usage.input_tokens or run.usage.output_tokens):
+                v.usage = f"↑ {run.usage.input_tokens:,}  ↓ {run.usage.output_tokens:,}"
+        if s.active_run_id:
+            v.busy = s.question is None
+            v.tick = int(monotonic() * 10)
+            v.mode = "Steer"
+            v.placeholder = "Guide this run or queue a follow-up…"
+            v.hints = f"Esc stop|Alt+Enter queue {('plan' if self._plan else 'task')}|Tab mode|Ctrl+K actions"
+        if s.question:
+            q = s.question
+            v.status = "Waiting for you"
+            if q.approval:
+                v.editable = False
+                v.mode = "Approval"
+                v.placeholder = (
+                    "● Deny      ○ Allow once"
+                    if self._option == 0
+                    else "○ Deny      ● Allow once"
+                )
+                v.hints = "←→ choose|Enter confirm|Esc stop"
+            else:
+                v.mode = "Answer"
+                v.placeholder = "Type your answer…"
+                v.hints = (
+                    "Tab suggestions|" if q.options else ""
+                ) + "Enter newline|Esc stop"
+            return v, self._answer, self._body
+        if s.follow_ups:
+            v.detail = f"{len(s.follow_ups)} follow-up(s) {'paused' if s.follow_ups_paused else 'queued'}  Ctrl+G"
+        if self._images:
+            labels = "  ".join(i.image.label for i in self._images)
+            v.detail = f"{v.detail}  {labels}  Alt+U remove".strip()
+        suggestions = self._completions()
+        if suggestions:
+            index = self._suggestion % len(suggestions)
+            command, description = suggestions[index]
+            v.detail = f"› {command}   {index + 1}/{len(suggestions)}   {description}"
+            v.hints = "Tab complete|↑↓ choose|Ctrl+K actions"
+        return v, self.prompt, self._body
+
+    def _completions(self) -> Rows:
+        prefix = self.prompt.text
+        if not prefix.startswith("/") or "\n" in prefix:
+            return []
+        commands = [
+            ("/model", "Choose provider and model"),
+            ("/reasoning", "Set reasoning effort"),
+            ("/tree", "Browse conversation branches"),
+            ("/commands", "Browse commands, prompts and skills"),
+            ("/reload", "Refresh configuration"),
+            ("/compact", "Summarize conversation history"),
+            ("/undo", "Preview a rewind"),
+            ("/redo", "Preview reapplying changes"),
+        ]
+        host = self.controller.extensions
+        if host and host.current:
+            commands.extend(
+                (item.slash, item.description) for item in host.current.catalog.commands
+            )
+        return [
+            (name, label)
+            for name, label in commands
+            if name.startswith(prefix) and name != prefix
+        ]
+
+    def preview(self, width: int = 100, height: int = 30) -> str:
+        return preview(*self.frame(), width, height)
+
+    async def run_async(self) -> None:
+        screen = Screen()
+        loop = asyncio.get_running_loop()
+        redraw = True
+
+        def resume() -> None:
+            nonlocal redraw
+            screen.clear()
+            redraw = True
+            self._refresh_rex()
+
+        try:
+            if hasattr(signal, "SIGCONT"):
+                loop.add_signal_handler(signal.SIGCONT, resume)
+            async with self.mounted():
+                next_update = 0.0
+                while self.running:
+                    if monotonic() >= next_update:
+                        changed = await self.refresh()
+                        redraw |= (
+                            changed
+                            or bool(self._snapshot and self._snapshot.active_run_id)
+                            or self.controller.storage_status == "failed"
+                        )
+                        next_update = monotonic() + 0.08
+                    if redraw:
+                        screen.draw(*self.frame())
+                        redraw = False
+                    event = screen.poll()
+                    if event is None:
+                        await asyncio.sleep(0.016)
+                    else:
+                        if event[0] == "ctrl+l":
+                            resume()
+                        else:
+                            await self.handle(*event)
+                        redraw = True
+        finally:
+            screen.close()
+            if hasattr(signal, "SIGCONT"):
+                loop.remove_signal_handler(signal.SIGCONT)
+
     def _refresh_rex(self) -> None:
-        if self.rex is not None:
+        if self.rex:
             self.rex.refresh(self._write_terminal, self.session_id)
 
-    async def on_mount(self) -> None:
-        if self.rex is not None:
-            self.controller.on_run_update = self.rex.update
-            self.run_worker(self.rex.watch(self._write_terminal), name="program status")
-        snapshots = await self.controller.snapshots()
-        if snapshots:
-            self._show(snapshots)
-        else:
-            await self.action_new_session()
-        self._prompt.focus()
-        self.run_worker(self._watch(), name="session updates")
-
-    async def _watch(self) -> None:
-        while True:
-            await asyncio.sleep(0.1)
-            self._show(await self.controller.snapshots())
-
-    def _show(self, snapshots: tuple[w.Snapshot, ...]) -> None:
-        snapshot = next((s for s in snapshots if s.session_id == self.session_id), None)
-        if snapshot is None and snapshots:
-            snapshot = snapshots[-1]
-        self.session_id = snapshot.session_id if snapshot is not None else None
-        previous_id = self._snapshot.session_id if self._snapshot is not None else None
-        switched = previous_id != self.session_id
-        if self.rex is not None and switched:
-            self.rex.select(self._write_terminal, self.session_id)
-        options = tuple(
-            ("↳ " + s.title if s.forked_from else s.title, s.session_id)
-            for s in reversed(snapshots)
-        )
-        options_changed = options != self._options
-        if options_changed:
-            self._options = options
-            self._sessions.set_options(
-                (Text(_single_line(title)), identity) for title, identity in options
-            )
-        if options_changed or switched:
-            self._sessions.value = (
-                self.session_id if self.session_id is not None else Select.NULL
-            )
-
-        if snapshot is not self._snapshot:
-            follow = switched or self._transcript.is_vertical_scroll_end
-            self._snapshot = snapshot
-            self._body.update(transcript(snapshot))
-            if follow:
-                self.call_after_refresh(self._transcript.scroll_end, animate=False)
-
-        storage_failed = self.controller.storage_status == "failed"
-        if storage_failed and self.rex is not None:
-            self.rex.storage_failed()
-        active = snapshot is not None and snapshot.active_run_id is not None
-        question = snapshot.question if snapshot is not None else None
-        question_id = question.question_id if question is not None else None
-        if question_id != self._question_id:
-            self._question_id = question_id
-            self._question_panel.display = question is not None
-            self._prompt.display = self._send.display = question is None
-            self._answer.clear()
-            if question is not None:
-                self._question_text.update(
-                    Text(question.question.translate(_TERMINAL_CONTROLS))
-                )
-                self._question_options.set_options(
-                    (Text(_single_line(option)), option) for option in question.options
-                )
-                self._question_options.display = bool(question.options)
-                if not self.screen.is_modal:
-                    self._answer.focus()
-            elif not self.screen.is_modal:
-                self._prompt.focus()
-        self._answer_button.disabled = storage_failed
-        self._new.disabled = storage_failed
-        self._delete.disabled = storage_failed or snapshot is None or active
-        self._history.disabled = snapshot is None or not snapshot.archived_runs
-        self._inspect.disabled = snapshot is None or not snapshot.runs
-        self._session_actions.disabled = (
-            storage_failed or snapshot is None or (len(snapshot.runs) <= int(active))
-        )
-        self._compact.disabled = (
-            storage_failed or snapshot is None or active or not snapshot.runs
-        )
-        self._plan.display = question is None
-        self._plan.tooltip = "Use read-only tools for the next task or queued follow-up"
-        self._queue.display = bool(active and question is None)
-        self._queue.disabled = (
-            storage_failed
-            or snapshot is None
-            or (active and snapshot.runs[-1].status != "running")
-        )
-        self._follow_up_bar.display = bool(snapshot and snapshot.follow_ups)
-        if snapshot is not None and snapshot.follow_ups:
-            count = len(snapshot.follow_ups)
-            status = f"{count} follow-up{'s' if count != 1 else ''} "
-            self._queue_status.update(
-                status + ("paused" if snapshot.follow_ups_paused else "queued")
-            )
-        self._follow_ups.disabled = storage_failed
-        self._send.disabled = (
-            storage_failed
-            or snapshot is None
-            or (active and snapshot.runs[-1].status == "cancelling")
-        )
-        self._send.label = "Steer" if active else "Send"
-        if storage_failed:
-            status = "Session storage failed. Restart Vega-punk to continue."
-        elif self._notice:
-            status = self._notice
-        elif snapshot is None:
-            status = "Create a session to begin."
-        elif question is not None:
-            status = "Waiting for your answer"
-        elif snapshot.runs:
-            status = (
-                "Read-only plan · " if snapshot.runs[-1].plan else ""
-            ) + snapshot.runs[-1].status.capitalize()
-        else:
-            status = "Ready"
-        if status != self._status.content:
-            self._status.update(status)
-
-    async def _apply(self, params: MutationParams) -> MutationResult | None:
+    async def handle(self, key: str, data: str = "") -> None:
+        if key == "ctrl+l":
+            self._refresh_rex()
+            return
+        if key in ("ctrl+q", "ctrl+c"):
+            if self.rex:
+                self.rex.quit(self._write_terminal)
+            self.running = False
+            return
+        if key == "resize":
+            return
+        body = self.panels[-1].body if self.panels else self._body
+        if key in ("pageup", "pagedown", "ctrl+home", "ctrl+end"):
+            body.scroll(key)
+            return
         self._notice = ""
+        if (not self.panels or self.panels[-1].reading) and body.search_key(key, data):
+            return
         try:
-            return await self.controller.mutate(params)
+            if self.panels:
+                if key == "escape":
+                    self.panels.pop()
+                else:
+                    await self.panels[-1].handle(key, data)
+            else:
+                await self._dispatch(key, data)
         except w.ProtocolError as error:
-            self._notice = _single_line(error.message)
+            self._notice = error.message
         except ResourceLimit:
             self._notice = "Session capacity reached. Create a new session to continue."
-        return None
+        except (OSError, ValueError) as error:
+            self._notice = str(error)
+        await self.refresh()
+
+    async def _dispatch(self, key: str, data: str = "") -> None:
+        s = self._snapshot
+        if key in ("ctrl+k", "f1"):
+            self._palette()
+        elif key == "ctrl+n":
+            await self.action_new_session()
+        elif key == "ctrl+t":
+            await self._sessions()
+        elif not s:
+            return
+        elif key == "escape":
+            if s.active_run_id:
+                await self.controller.mutate(
+                    w.Cancel(
+                        server_instance_id=self.controller.instance_id,
+                        mutation_id=uuid4().hex,
+                        session_id=s.session_id,
+                        run_id=s.active_run_id,
+                    )
+                )
+        elif key == "ctrl+f":
+            self._body.search_key(key, data)
+        elif key == "ctrl+o":
+            self._expanded = not self._expanded
+            self._body.update(transcript(s, self._expanded), False)
+        elif key == "ctrl+r":
+            await self._runs(s)
+        elif key == "ctrl+g":
+            self._queue(s)
+        elif key == "history":
+            if s.archived_runs:
+                await self._run(s, s.archived_runs)
+            else:
+                self._notice = "No archived runs"
+        elif key == "inspect":
+            if s.runs:
+                await self._inspect(s.session_id, s.runs[-1].run_id)
+            else:
+                self._notice = "No requests to inspect."
+        elif key == "tree":
+            await self._sessions(tree=True)
+        elif s.question:
+            q = s.question
+            if q.approval:
+                if key in ("left", "right", "tab", "backtab"):
+                    self._option = 1 - self._option
+                elif key == "enter":
+                    await self._answer_pending(
+                        s, q, "Allow once" if self._option else "Deny"
+                    )
+            elif key in ("tab", "backtab") and q.options:
+                self._option = (self._option + (-1 if key == "backtab" else 1)) % len(
+                    q.options
+                )
+                self._answer.load_text(q.options[self._option])
+            elif key == "ctrl+s":
+                await self._answer_pending(s, q, self._answer.text)
+            else:
+                self._answer.edit(key, data)
+        elif key == "ctrl+s":
+            await self.action_send()
+        elif key == "alt+enter":
+            await self._submit(s, self.prompt.text, queue=True)
+        elif key in ("up", "down", "tab", "backtab") and (
+            suggestions := self._completions()
+        ):
+            if key == "tab":
+                self.prompt.load_text(
+                    suggestions[self._suggestion % len(suggestions)][0] + " "
+                )
+                self._suggestion = 0
+            else:
+                self._suggestion += 1 if key == "down" else -1
+        elif key in ("tab", "backtab", "mode"):
+            self._plan = not self._plan
+        elif key == "alt+h" or (key == "up" and not self.prompt.text):
+            self._prompts(s)
+        elif key == "ctrl+p":
+            self._draft_plan(s)
+        elif key == "alt+m":
+            self._model(s)
+        elif key == "alt+k":
+            await self._commands()
+        elif key == "alt+i":
+
+            async def attach(index: int, path: str) -> None:
+                if path:
+                    await self._attach_image(path)
+                    self.panels.clear()
+
+            self.panels.append(
+                Panel(
+                    "Attach an image",
+                    [],
+                    attach,
+                    placeholder="Path to PNG, JPEG, WebP or GIF",
+                )
+            )
+        elif key == "alt+v":
+            await self._attach_image(None)
+        elif key == "alt+u":
+            self._attachments[s.session_id] = self._images[:-1]
+        elif key == "delete_session":
+            await self._delete(s)
+        elif key == "compact":
+            if (
+                not s.active_run_id
+                and s.runs
+                and self.controller.provider != "embedded"
+            ):
+                await self._submit(s, "/compact", compact=True)
+            else:
+                self._notice = "Open an idle conversation with a live provider first."
+        elif key in ("undo", "redo"):
+            await self._rollback(s, key == "redo")
+        else:
+            self._suggestion = 0
+            self.prompt.edit(key, data)
+
+    def _palette(self) -> None:
+        actions = [
+            ("Switch session", "Ctrl+T"),
+            ("New session", "Ctrl+N"),
+            ("Conversation tree", "tree"),
+            ("Find in conversation", "Ctrl+F"),
+            ("Saved runs", "Ctrl+R"),
+            ("History", "history"),
+            ("Inspect latest request", "inspect"),
+            ("Follow-ups", "Ctrl+G"),
+            ("Toggle tool output", "Ctrl+O"),
+        ]
+        if self._snapshot and not self._snapshot.question:
+            actions.extend(
+                [
+                    ("Recall a prompt", "Alt+H"),
+                    ("Choose model", "Alt+M"),
+                    ("Commands, prompts and skills", "Alt+K"),
+                    ("Toggle build / plan", "Tab"),
+                    ("Draft implementation task", "Ctrl+P"),
+                    ("Attach image", "Alt+I"),
+                    ("Paste image", "Alt+V"),
+                    ("Remove last image", "Alt+U"),
+                    ("Compact conversation", "compact"),
+                    ("Undo turn", "undo"),
+                    ("Redo turn", "redo"),
+                    ("Delete session", "delete_session"),
+                ]
+            )
+
+        async def select(i: int, text: str) -> None:
+            self.panels.clear()
+            action = actions[i][1].lower()
+            await self._dispatch("mode" if action == "tab" else action)
+
+        self.panels.append(
+            Panel(
+                "Actions",
+                [(name, key if key[0].isupper() else "") for name, key in actions],
+                select,
+                search=True,
+            )
+        )
 
     async def action_new_session(self) -> None:
-        result = await self._apply(
+        result = await self.controller.mutate(
             w.Create(
                 server_instance_id=self.controller.instance_id,
                 mutation_id=uuid4().hex,
@@ -531,362 +506,639 @@ class TerminalApp(App[None]):
         )
         if isinstance(result, w.Created):
             self.session_id = result.session_id
-            self._prompt.focus()
-        self._show(await self.controller.snapshots())
-
-    def action_draft_plan(self) -> None:
-        snapshot = self._snapshot
-        if (
-            not snapshot
-            or snapshot.active_run_id
-            or not snapshot.runs
-            or not snapshot.runs[-1].todos
-        ):
-            self.notify("Open an idle session with a checklist first.")
-            return
-        if self._prompt.text.strip():
-            self.notify("Clear your current draft before loading a plan.")
-            return
-        self._prompt.load_text(
-            "Implement this plan:\n"
-            + "\n".join(
-                "- " + _single_line(todo.text) for todo in snapshot.runs[-1].todos
-            )
-        )
-        self._plan.value = False
-        self._prompt.focus()
-
-    async def action_send(self) -> None:
-        snapshot = self._snapshot
-        if snapshot is not None and snapshot.question is not None:
-            await self._answer_pending(snapshot, snapshot.question)
-            return
-        prompt = self._prompt.text
-        if self._send.disabled or snapshot is None or not prompt.strip():
-            return
-        if snapshot.active_run_id is None:
-            params: w.Start | w.Steer = w.Start(
-                server_instance_id=self.controller.instance_id,
-                mutation_id=uuid4().hex,
-                session_id=snapshot.session_id,
-                expected_seq=snapshot.seq,
-                extensions=w.Extensions(run=w.RunOptions(plan=self._plan.value)),
-                input=(w.TextInput(text=prompt),),
-            )
-        else:
-            params = w.Steer(
-                server_instance_id=self.controller.instance_id,
-                mutation_id=uuid4().hex,
-                session_id=snapshot.session_id,
-                run_id=snapshot.active_run_id,
-                input=(w.TextInput(text=prompt),),
-            )
-        result = await self._apply(params)
-        if isinstance(result, (w.Accepted, w.Steered)) and self._prompt.text == prompt:
-            self._prompt.clear()
-        self._show(await self.controller.snapshots())
-        self._prompt.focus()
+        await self.refresh()
 
     async def _answer_pending(
-        self, snapshot: w.Snapshot, question: w.QuestionView
+        self, s: w.Snapshot, q: w.QuestionView, answer: str
     ) -> None:
-        answer = self._answer.text
-        if not answer.strip() or self._answer_button.disabled:
+        if answer.strip():
+            await self.controller.mutate(
+                w.AnswerQuestion(
+                    server_instance_id=self.controller.instance_id,
+                    mutation_id=uuid4().hex,
+                    session_id=s.session_id,
+                    run_id=q.run_id,
+                    question_id=q.question_id,
+                    approval=q.approval,
+                    answer=answer,
+                )
+            )
+
+    def _prompts(self, s: w.Snapshot) -> None:
+        prompts: list[str] = []
+        seen: set[str] = set()
+        for message in reversed(s.messages):
+            if message.role != "user" or ":job:" in message.message_id:
+                continue
+            text = "".join(p.text for p in message.parts if isinstance(p, w.TextPart))
+            if text.strip() and text not in seen:
+                prompts.append(text)
+                seen.add(text)
+        if not prompts:
+            self._notice = "No recent prompts in this session."
             return
-        await self._apply(
-            w.AnswerQuestion(
-                server_instance_id=self.controller.instance_id,
-                mutation_id=uuid4().hex,
-                session_id=snapshot.session_id,
-                run_id=question.run_id,
-                question_id=question.question_id,
-                answer=answer,
+
+        async def recall(index: int, query: str) -> None:
+            self.prompt.edit("paste", prompts[index])
+            self.panels.pop()
+
+        self.panels.append(
+            Panel(
+                "Recent prompts",
+                [(" ".join(text.split()), "") for text in prompts],
+                recall,
+                search=True,
+                detail="Insert text at the cursor · Images stay with the original prompt.",
             )
         )
-        self._show(await self.controller.snapshots())
 
-    async def action_queue_follow_up(self) -> None:
-        snapshot = self._snapshot
-        prompt = self._prompt.text
+    def _draft_plan(self, s: w.Snapshot) -> None:
+        if s.active_run_id or not s.runs or not s.runs[-1].todos:
+            self._notice = "Open an idle session with a checklist first."
+        elif self.prompt.text.strip():
+            self._notice = "Clear your current draft before loading a plan."
+        else:
+            self.prompt.load_text(
+                "Implement this plan:\n"
+                + "\n".join("- " + todo.text for todo in s.runs[-1].todos)
+            )
+            self._plan = False
+
+    async def _attach_image(self, path: str | None) -> None:
+        if not self.session_id:
+            return
+        try:
+            item = await asyncio.to_thread(_read_image, path)
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            Image.DecompressionBombError,
+        ) as error:
+            raise ValueError(f"Cannot attach image: {error}") from error
+        images = self._images + (item,)
         if (
-            self._queue.disabled
-            or snapshot is None
-            or snapshot.active_run_id is None
-            or snapshot.question is not None
-            or not prompt.strip()
+            len(images) > MAX_IMAGES
+            or sum(len(i.data) for i in images) > MAX_INPUT_BYTES
         ):
-            return
-        result = await self._apply(
-            w.UpdateFollowUps(
+            raise ValueError("Attach up to four images totalling at most 8 MiB")
+        self._attachments[self.session_id] = images
+
+    async def _select_model(self, s: w.Snapshot, choice: w.Selection) -> None:
+        await self.controller.mutate(
+            w.SelectModel(
                 server_instance_id=self.controller.instance_id,
                 mutation_id=uuid4().hex,
-                session_id=snapshot.session_id,
-                run_id=snapshot.active_run_id,
-                action="add",
-                extensions=w.Extensions(run=w.RunOptions(plan=self._plan.value)),
-                input=(w.TextInput(text=prompt),),
+                session_id=s.session_id,
+                expected_seq=s.seq,
+                selection=choice,
             )
         )
-        if isinstance(result, w.FollowUpsUpdated) and self._prompt.text == prompt:
-            self._prompt.clear()
-        self._show(await self.controller.snapshots())
-        self._prompt.focus()
 
-    async def _edit_follow_ups(self, snapshot: w.Snapshot) -> None:
-        async def apply(action: FollowUpAction | None) -> None:
-            if action is not None:
-                await self._apply(
-                    w.UpdateFollowUps(
+    def _model(self, s: w.Snapshot) -> None:
+        pool = self.controller.pool
+        if not pool or s.active_run_id or s.follow_ups:
+            self._notice = "Choose an idle live session with no queued prompts."
+            return
+        current = s.selection or pool.default
+
+        async def provider(i: int, text: str) -> None:
+            name = PROVIDERS[i]
+            same = name == current.provider
+
+            async def apply(j: int, model: str) -> None:
+                choice = selection_command(["/model", name, model, EFFORTS[j]], current)
+                await self._select_model(s, choice)
+                self.panels.clear()
+
+            self.panels.append(
+                Panel(
+                    f"{name}  /  Model ID and reasoning effort",
+                    [(effort, "") for effort in EFFORTS],
+                    apply,
+                    placeholder="Enter a model ID",
+                    initial=current.model if same else "",
+                    selected=EFFORTS.index(current.reasoning) if same else 0,
+                    detail="History, tool results and images go to this provider.",
+                )
+            )
+
+        self.panels.append(
+            Panel(
+                "Choose provider",
+                [(p, "current" if p == current.provider else "") for p in PROVIDERS],
+                provider,
+                search=True,
+                selected=PROVIDERS.index(current.provider),
+            )
+        )
+
+    async def _commands(self) -> None:
+        catalog = await self.controller.reload_config()
+
+        async def insert(i: int, text: str) -> None:
+            self.prompt.load_text(catalog.commands[i].slash + " " + self.prompt.text)
+            self.panels.clear()
+
+        detail = catalog.warning or "Tools  ·  " + ", ".join(catalog.tools)
+        if not catalog.commands:
+            detail = "No commands or skills found.  " + detail
+        self.panels.append(
+            Panel(
+                "Commands, prompts and skills",
+                [(c.slash + "   " + c.description, "") for c in catalog.commands],
+                insert,
+                search=True,
+                detail=detail,
+            )
+        )
+
+    async def action_send(self) -> None:
+        s = self._snapshot
+        if not s or s.question:
+            return
+        prompt = self.prompt.text
+        cmd = prompt.split()
+        if cmd == ["/reload"]:
+            catalog = await self.controller.reload_config()
+            self._notice = (
+                catalog.warning
+                or f"Reloaded {len(catalog.commands)} commands and {len(catalog.tools)} tools"
+            )
+        elif cmd == ["/commands"]:
+            await self._commands()
+        elif cmd == ["/tree"]:
+            await self._sessions(tree=True)
+        elif cmd[:1] in (["/undo"], ["/redo"]):
+            if len(cmd) > 1 and (
+                cmd[0] != "/undo"
+                or len(cmd) != 2
+                or not cmd[1].isdecimal()
+                or len(cmd[1]) > 15
+            ):
+                raise ValueError("Use /undo, /undo RUN_NUMBER, or /redo.")
+            await self._rollback(
+                s, cmd[0] == "/redo", int(cmd[1]) if len(cmd) == 2 else None
+            )
+        elif self.controller.pool and cmd[:1] in (["/model"], ["/reasoning"]):
+            if cmd == ["/model"]:
+                self._model(s)
+            else:
+                await self._select_model(
+                    s,
+                    selection_command(cmd, s.selection or self.controller.pool.default),
+                )
+        else:
+            await self._submit(s, prompt)
+            return
+        self.prompt.load_text("")
+
+    async def _submit(
+        self, s: w.Snapshot, prompt: str, *, queue: bool = False, compact: bool = False
+    ) -> None:
+        if not prompt.strip() and not self._images:
+            return
+        if queue and not s.active_run_id:
+            self._notice = "Queue a follow-up while a task is running."
+            return
+        if (
+            self.controller.pool
+            and not (s.selection or self.controller.pool.default).model
+        ):
+            self._model(s)
+            return
+        items: tuple[w.Input, ...] = () if compact else self._images
+        if prompt.strip():
+            items += (w.TextInput(text=prompt),)
+        extensions = w.Extensions(run=w.RunOptions(plan=self._plan and not compact))
+        instance = self.controller.instance_id
+        params: MutationParams
+        if queue:
+            params = w.UpdateFollowUps(
+                server_instance_id=instance,
+                mutation_id=uuid4().hex,
+                session_id=s.session_id,
+                run_id=s.active_run_id,
+                action="add",
+                extensions=extensions,
+                input=items,
+            )
+        elif s.active_run_id:
+            params = w.Steer(
+                server_instance_id=instance,
+                mutation_id=uuid4().hex,
+                session_id=s.session_id,
+                run_id=s.active_run_id,
+                input=items,
+            )
+        else:
+            params = w.Start(
+                server_instance_id=instance,
+                mutation_id=uuid4().hex,
+                session_id=s.session_id,
+                expected_seq=s.seq,
+                extensions=extensions,
+                input=items,
+            )
+        await self.controller.mutate(params)
+        if not compact:
+            self.prompt.load_text("")
+            self._attachments.pop(s.session_id, None)
+        self._body.scroll("ctrl+end")
+
+    def _queue(self, s: w.Snapshot) -> None:
+        if not s.follow_ups:
+            self._notice = "No queued follow-ups."
+            return
+        options = [
+            (
+                f"{i}. {len(item.images)} image(s)  {item.text}"
+                if item.images
+                else f"{i}. {item.text}",
+                "remove",
+            )
+            for i, item in enumerate(s.follow_ups, 1)
+        ]
+        if not s.active_run_id:
+            options.insert(0, ("Resume queue", ""))
+
+        async def choose(i: int, text: str) -> None:
+            resume = not s.active_run_id and i == 0
+            item = s.follow_ups[0 if resume else i - int(not s.active_run_id)]
+            await self.controller.mutate(
+                w.UpdateFollowUps(
+                    server_instance_id=self.controller.instance_id,
+                    mutation_id=uuid4().hex,
+                    session_id=s.session_id,
+                    action="resume" if resume else "remove",
+                    follow_up_id=item.follow_up_id,
+                )
+            )
+            self.panels.clear()
+
+        self.panels.append(
+            Panel(
+                "Paused follow-ups" if s.follow_ups_paused else "Queued follow-ups",
+                options,
+                choose,
+            )
+        )
+
+    async def _delete(self, s: w.Snapshot) -> None:
+        if s.active_run_id:
+            raise ValueError("Stop the run before deleting this session.")
+
+        async def confirm(i: int, text: str) -> None:
+            if i:
+                await self.controller.mutate(
+                    w.Delete(
                         server_instance_id=self.controller.instance_id,
                         mutation_id=uuid4().hex,
-                        session_id=snapshot.session_id,
-                        action=action.action,
-                        follow_up_id=action.follow_up_id,
+                        session_id=s.session_id,
+                        expected_seq=s.seq,
                     )
                 )
-                self._show(await self.controller.snapshots())
+                self._drafts.pop(s.session_id, None)
+                self._attachments.pop(s.session_id, None)
+            self.panels.clear()
 
-        await self.push_screen(FollowUpsScreen(snapshot), apply)
+        self.panels.append(
+            Panel(
+                "Delete session and transcript?",
+                [("Keep session", ""), ("Delete permanently", "")],
+                confirm,
+                detail=s.title,
+            )
+        )
 
-    async def _saved_run_action(self, action: SavedRunAction | None) -> None:
-        if action is None:
-            return
-        if action.action == "changes":
-            snapshot = self._snapshot
-            if snapshot is None or snapshot.session_id != action.session_id:
+    async def _sessions(self, tree: bool = False) -> None:
+        views = await self.controller.snapshots()
+        rows = (
+            branch_rows(views)
+            if tree
+            else [(s.title, s.session_id) for s in reversed(views)]
+        )
+        source = self.session_id or ""
+
+        async def select(i: int, text: str) -> None:
+            target = next(v for v in views if v.session_id == rows[i][1])
+            if not tree:
+                self.session_id = target.session_id
+                self.panels.clear()
                 return
-            try:
-                if action.ordinal <= snapshot.archived_runs:
-                    page = await self.controller.history_page(
-                        w.SessionHistory(
-                            session_id=action.session_id, before=action.ordinal + 1
+
+            async def rename(index: int, title: str) -> None:
+                await self.controller.mutate(
+                    w.Rename(
+                        server_instance_id=self.controller.instance_id,
+                        mutation_id=uuid4().hex,
+                        session_id=target.session_id,
+                        expected_seq=target.seq,
+                        title=title,
+                    )
+                )
+                self.panels.clear()
+
+            async def summary(index: int, focus: str) -> None:
+                summarize = self.controller.branch_summary
+                if summarize is None:
+                    return
+                draft = self._drafts.get(target.session_id)
+                if self.prompt.text.strip() or (draft and draft.text.strip()):
+                    raise ValueError(
+                        "Clear the drafts in both sessions before loading a summary."
+                    )
+                handoff = await summarize(
+                    w.BranchSummary(
+                        session_id=source, target_id=target.session_id, focus=focus
+                    )
+                )
+                self.session_id = target.session_id
+                self.prompt.load_text(handoff.text)
+                self._notice = "Review the branch summary before sending."
+                self.panels.clear()
+
+            async def branch(j: int, value: str) -> None:
+                if j == 0:
+                    self.session_id = target.session_id
+                    self.panels.clear()
+                elif j == 1:
+                    self.panels.append(
+                        Panel(
+                            "Rename session",
+                            [],
+                            rename,
+                            placeholder="New name",
+                            initial=target.title,
                         )
                     )
-                    if page.entry is None:
-                        return
-                    run = page.entry.run
                 else:
-                    run = snapshot.runs[action.ordinal - snapshot.archived_runs - 1]
-                review = await self.controller.changes(
-                    w.Changes(session_id=action.session_id, run_id=run.run_id)
-                )
-            except w.ProtocolError as error:
-                self.notify(error.message, severity="error")
-                return
-            await self.push_screen(
-                ChangesScreen(
-                    self.controller,
-                    action.session_id,
-                    run.run_id,
-                    snapshot.seq,
-                    review,
-                )
+                    self.panels.append(
+                        Panel(
+                            "Summarize and switch",
+                            [],
+                            summary,
+                            placeholder="Optional focus",
+                            detail="Uses model requests to summarize this branch.",
+                        )
+                    )
+
+            options = [("Switch", ""), ("Rename", "")]
+            if self.controller.branch_summary and source != target.session_id:
+                options.append(("Summarize and switch", ""))
+            self.panels.append(
+                Panel(target.title, options, branch, detail=target.session_id)
             )
+
+        self.panels.append(
+            Panel(
+                "Conversation tree" if tree else "Sessions",
+                [(title, "current" if sid == source else "") for title, sid in rows],
+                select,
+                search=True,
+                selected=next(
+                    (i for i, (_, sid) in enumerate(rows) if sid == source), 0
+                ),
+                detail=f"Current  {source}" if tree else "",
+            )
+        )
+
+    async def _runs(self, s: w.Snapshot) -> None:
+        runs = list(reversed(list(enumerate(s.runs, s.archived_runs + 1))))
+        if not runs:
+            self._notice = "No runs yet."
             return
-        if action.action == "fork":
-            result = await self._apply(
+
+        async def choose(i: int, text: str) -> None:
+            await self._run(s, runs[i][0])
+
+        self.panels.append(
+            Panel(
+                "Saved runs",
+                [(f"Run {n}", run.status) for n, run in runs],
+                choose,
+                search=True,
+            )
+        )
+
+    async def _run(self, s: w.Snapshot, n: int) -> None:
+        sid = s.session_id
+        if n > s.archived_runs:
+            entry = recent_run(s, n)
+        else:
+            page = await self.controller.history_page(
+                w.SessionHistory(session_id=sid, before=n + 1)
+            )
+            if not page.entry:
+                raise ValueError("Archived run unavailable.")
+            entry = page.entry
+        run = entry.run
+        options = ["Inspect request"]
+        if run.run_id != s.active_run_id:
+            options.extend(["Fork", "Export"])
+            if (
+                run.status == "completed"
+                and run.stop_reason != "compacted"
+                and entry.messages
+            ):
+                options.append("Fork at message")
+            if self.controller.checkpoints:
+                options.append("Changes")
+        if n > 1:
+            options.append("Older")
+        if n < s.archived_runs + len(s.runs):
+            options.append("Newer")
+
+        async def fork(message_id: str | None = None, before: bool = False) -> None:
+            result = await self.controller.mutate(
                 w.ForkSession(
                     server_instance_id=self.controller.instance_id,
                     mutation_id=uuid4().hex,
-                    session_id=action.session_id,
-                    through=action.ordinal,
+                    session_id=sid,
+                    through=n,
+                    message_id=message_id,
+                    before_message=before,
                 )
             )
             if isinstance(result, w.Created):
                 self.session_id = result.session_id
-            self._show(await self.controller.snapshots())
-            return
-        if action.action == "fork_message":
-            snapshot = self._snapshot
-            if snapshot is None or snapshot.session_id != action.session_id:
-                return
-            try:
-                if action.ordinal <= snapshot.archived_runs:
-                    page = await self.controller.history_page(
-                        w.SessionHistory(
-                            session_id=action.session_id, before=action.ordinal + 1
+                self.panels.clear()
+
+        async def export(index: int, filename: str) -> None:
+            path = Path(filename).expanduser()
+            records = self.controller.export_session(
+                w.ExportSession(session_id=sid, through=n)
+            )
+            async with aclosing(records):
+                await write_export(path, records)
+            self._notice = f"Exported {path}"
+            self.panels.clear()
+
+        async def choose(i: int, text: str) -> None:
+            match options[i]:
+                case "Fork":
+                    await fork()
+                case "Export":
+                    self.panels.append(
+                        Panel(
+                            "Export as JSONL",
+                            [],
+                            export,
+                            placeholder="Path",
+                            initial=f"vega-{sid[:8]}-run-{n}.jsonl",
                         )
                     )
-                    entry = page.entry
-                else:
-                    entry = next(
-                        (
-                            run
-                            for run in recent_runs(snapshot, action.ordinal)
-                            if run.ordinal == action.ordinal
-                        ),
-                        None,
+                case "Fork at message":
+                    messages = [m for m in entry.messages if m.status == "complete"]
+
+                    async def boundary(j: int, value: str) -> None:
+                        await fork(messages[j // 2].message_id, before=j % 2 == 0)
+
+                    items: Rows = []
+                    for message in messages:
+                        label = (
+                            message.role.title()
+                            + "  ·  "
+                            + " ".join(
+                                p.text
+                                for p in message.parts
+                                if isinstance(p, w.TextPart)
+                            )
+                        )
+                        items.extend([(label, "before"), (label, "after")])
+                    self.panels.append(
+                        Panel("Fork at message", items, boundary, search=True)
                     )
-            except w.ProtocolError as error:
-                self.notify(error.message, severity="error")
-                return
-            if (
-                entry is None
-                or entry.run.status != "completed"
-                or entry.run.stop_reason == "compacted"
-                or not entry.messages
-            ):
-                self.notify("Select a completed conversation run", severity="warning")
-                return
-
-            async def fork(boundary: tuple[str, bool] | None) -> None:
-                if boundary is None:
-                    return
-                message_id, before = boundary
-                result = await self._apply(
-                    w.ForkSession(
-                        server_instance_id=self.controller.instance_id,
-                        mutation_id=uuid4().hex,
-                        session_id=action.session_id,
-                        through=action.ordinal,
-                        message_id=message_id,
-                        before_message=before,
+                case "Inspect request":
+                    await self._inspect(sid, run.run_id)
+                case "Changes":
+                    review = await self.controller.changes(
+                        w.Changes(session_id=sid, run_id=run.run_id)
                     )
-                )
-                if isinstance(result, w.Created):
-                    self.session_id = result.session_id
-                self._show(await self.controller.snapshots())
+                    self._changes(s, run.run_id, review)
+                case "Older" | "Newer":
+                    self.panels.pop()
+                    await self._run(s, n + (-1 if options[i] == "Older" else 1))
 
-            await self.push_screen(ForkMessageScreen(entry), fork)
-            return
-
-        async def save(filename: str | None) -> None:
-            if not filename:
-                return
-            try:
-                path = Path(filename).expanduser()
-                export = self.controller.export_session(
-                    w.ExportSession(
-                        session_id=action.session_id, through=action.ordinal
-                    )
-                )
-                async with aclosing(export) as records:
-                    await write_export(path, records)
-            except (OSError, ValueError, w.ProtocolError) as error:
-                self._notice = "Cannot export · " + _single_line(str(error))
-            else:
-                self._notice = "Exported " + _single_line(str(path))
-            self._show(await self.controller.snapshots())
-
-        await self.push_screen(
-            ExportPathScreen(
-                f"vega-{action.session_id[:8]}-run-{action.ordinal}.jsonl"
-            ),
-            save,
-        )
-
-    async def action_cancel_run(self) -> None:
-        snapshot = self._snapshot
-        if snapshot is None or snapshot.active_run_id is None:
-            return
-        await self._apply(
-            w.Cancel(
-                server_instance_id=self.controller.instance_id,
-                mutation_id=uuid4().hex,
-                session_id=snapshot.session_id,
-                run_id=snapshot.active_run_id,
+        self.panels.append(
+            Panel(
+                f"Run {n}  ·  {run.status}",
+                [(label, "") for label in options],
+                choose,
+                blocks=transcript(entry, True),
             )
         )
-        self._show(await self.controller.snapshots())
 
-    async def on_select_changed(self, event: Select.Changed) -> None:
-        value: object = event.value
-        if event.select is self._question_options:
-            if isinstance(value, str) and value == self._question_options.value:
-                self._answer.load_text(value)
-                self._answer.move_cursor((0, len(value)))
-                self._answer.focus()
-            return
-        if value != self._sessions.value:
-            return
-        if value is Select.NULL and self.session_id is not None:
-            self._sessions.value = self.session_id
-        elif isinstance(value, str) and value != self.session_id:
-            self.session_id = value
-            self._notice = ""
-            self._show(await self.controller.snapshots())
+    async def _inspect(self, sid: str, run_id: str, index: int | None = None) -> None:
+        inspection = await self.controller.run_inspection(
+            w.InspectRun(session_id=sid, run_id=run_id, request_index=index)
+        )
+        count = inspection.request_count
+        current = inspection.request.index if inspection.request else 0
+        options: list[tuple[str, int | None]] = [("Latest", None)]
+        if current > 1:
+            options.append(("Earlier", current - 1))
+        if current < count:
+            options.append(("Later", current + 1))
 
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        match event.button.id:
-            case "new":
-                await self.action_new_session()
-            case "send":
-                await self.action_send()
-            case "queue-follow-up":
-                await self.action_queue_follow_up()
-            case "follow-ups":
-                if self._snapshot is not None and self._snapshot.follow_ups:
-                    await self._edit_follow_ups(self._snapshot)
-            case "saved-runs":
-                if self._snapshot is not None and not self._session_actions.disabled:
-                    await self.push_screen(
-                        SessionActionsScreen(
-                            self._snapshot,
-                            changes=self.controller.checkpoints is not None,
-                        ),
-                        self._saved_run_action,
-                    )
-            case "answer-question":
-                snapshot = self._snapshot
-                if snapshot is not None and snapshot.question is not None:
-                    await self._answer_pending(snapshot, snapshot.question)
-            case "compact":
-                snapshot = self._snapshot
-                if (
-                    snapshot is not None
-                    and snapshot.active_run_id is None
-                    and self.controller.provider != "demo"
-                ):
-                    await self._apply(
-                        w.Start(
+        async def navigate(i: int, text: str) -> None:
+            self.panels.pop()
+            await self._inspect(sid, run_id, options[i][1])
+
+        self.panels.append(
+            Panel(
+                f"Prepared request {current} of {count}",
+                [(label, "") for label, _ in options],
+                navigate,
+                blocks=render_inspection(inspection),
+            )
+        )
+
+    def _changes(self, s: w.Snapshot, run_id: str, review: w.Review) -> None:
+        async def select(i: int, text: str) -> None:
+            files = review.files[i - 1 : i] if i else review.files
+            if any(f.status == "conflict" for f in files) or not any(
+                f.status == "ready" for f in files
+            ):
+                raise ValueError("Resolve conflicts or select a file ready to restore.")
+
+            async def confirm(j: int, value: str) -> None:
+                if j:
+                    await self.controller.changes(
+                        w.Undo(
+                            session_id=s.session_id,
+                            run_id=run_id,
+                            expected_seq=s.seq,
                             server_instance_id=self.controller.instance_id,
-                            mutation_id=uuid4().hex,
-                            session_id=snapshot.session_id,
-                            expected_seq=snapshot.seq,
-                            input=(w.TextInput(text="/compact"),),
+                            path=files[0].path if i else None,
                         )
                     )
-                    self._show(await self.controller.snapshots())
-            case "history":
-                snapshot = self._snapshot
-                if snapshot is not None and snapshot.archived_runs:
-                    await self.push_screen(
-                        SessionHistoryScreen(self.controller, snapshot),
-                        self._saved_run_action,
-                    )
-            case "inspect":
-                snapshot = self._snapshot
-                if snapshot is not None and snapshot.runs:
-                    runs = tuple(
-                        (f"Run {number} · {run.status}", run.run_id)
-                        for number, run in enumerate(
-                            snapshot.runs, start=snapshot.archived_runs + 1
-                        )
-                    )
-                    await self.push_screen(
-                        RequestInspectorScreen(
-                            self.controller, snapshot.session_id, runs
-                        )
-                    )
-            case "delete":
-                snapshot = self._snapshot
-                if snapshot is not None:
-                    await self._confirm_delete(snapshot)
+                    self.panels.clear()
+                    self._notice = "Selected changes restored."
+                else:
+                    self.panels.pop()
 
-    async def _confirm_delete(self, snapshot: w.Snapshot) -> None:
-        async def delete(confirmed: bool | None) -> None:
-            if confirmed:
-                await self._apply(
-                    w.Delete(
-                        server_instance_id=self.controller.instance_id,
-                        mutation_id=uuid4().hex,
-                        session_id=snapshot.session_id,
-                        expected_seq=snapshot.seq,
-                    )
+            self.panels.append(
+                Panel(
+                    "Restore selected files?",
+                    [("Cancel", ""), ("Confirm undo", "")],
+                    confirm,
+                    blocks=changes(files, review.incomplete),
+                    detail="This removes files created by the run.",
                 )
-                self._show(await self.controller.snapshots())
+            )
 
-        await self.push_screen(ConfirmDelete(snapshot.title), delete)
+        options = [("Undo all", "")] + [(repr(f.path), f.status) for f in review.files]
+        self.panels.append(
+            Panel(
+                "Run changes",
+                options,
+                select,
+                blocks=changes(review.files, review.incomplete),
+            )
+        )
+
+    async def _rollback(
+        self, s: w.Snapshot, redo: bool, first: int | None = None
+    ) -> None:
+        params = w.Rollback(
+            session_id=s.session_id,
+            server_instance_id=self.controller.instance_id,
+            expected_seq=s.seq,
+            redo=redo,
+            first_run=first,
+        )
+        review = await self.controller.rollback(params)
+
+        async def apply(i: int, text: str) -> None:
+            if i:
+                result = await self.controller.rollback(
+                    msgspec.structs.replace(params, confirm=True)
+                )
+                self.session_id = result.session_id
+                self.prompt.load_text("" if redo else result.prompt)
+            self.panels.clear()
+
+        items = [("Cancel", "")]
+        blocked = any(f.status != "ready" for f in review.files)
+        if not blocked:
+            items.append(("Confirm redo" if redo else "Confirm undo", ""))
+        self.panels.append(
+            Panel(
+                "Return and reapply changes?"
+                if redo
+                else "Fork before this prompt and restore files?",
+                items,
+                apply,
+                blocks=[
+                    ("user", review.prompt),
+                    *changes(review.files, review.incomplete),
+                ],
+                detail="Conflicts block this action."
+                if blocked
+                else "Git history and external effects stay in place.",
+            )
+        )
 
 
 async def run_terminal(

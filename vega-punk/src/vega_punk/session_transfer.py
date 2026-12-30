@@ -10,6 +10,7 @@ import msgspec
 
 from vega_punk import wire as w
 from vega_punk.conversation_context import extend_memory, run_history
+from vega_punk.domain import CompactionCheckpoint, Message
 from vega_punk.file_io import run_owned
 
 
@@ -31,21 +32,26 @@ def saved_through(snapshot: w.Snapshot, through: int | None) -> int:
     return last if through is None else through
 
 
+def recent_run(snapshot: w.Snapshot, ordinal: int) -> w.ArchivedRun:
+    """Project one run from the live tail using its session-wide ordinal."""
+    index = ordinal - snapshot.archived_runs - 1
+    if not 0 <= index < len(snapshot.runs):
+        raise w.ProtocolError("not_found", "Run is no longer in the live session")
+    run = snapshot.runs[index]
+    return w.ArchivedRun(
+        ordinal=ordinal,
+        run=run,
+        messages=tuple(item for item in snapshot.messages if item.run_id == run.run_id),
+        tools=tuple(item for item in snapshot.tools if item.run_id == run.run_id),
+        steering=tuple(item for item in snapshot.steering if item.run_id == run.run_id),
+    )
+
+
 def recent_runs(snapshot: w.Snapshot, through: int) -> tuple[w.ArchivedRun, ...]:
+    last = min(through, snapshot.archived_runs + len(snapshot.runs))
     return tuple(
-        w.ArchivedRun(
-            ordinal=ordinal,
-            run=run,
-            messages=tuple(
-                item for item in snapshot.messages if item.run_id == run.run_id
-            ),
-            tools=tuple(item for item in snapshot.tools if item.run_id == run.run_id),
-            steering=tuple(
-                item for item in snapshot.steering if item.run_id == run.run_id
-            ),
-        )
-        for ordinal, run in enumerate(snapshot.runs, snapshot.archived_runs + 1)
-        if ordinal <= through
+        recent_run(snapshot, ordinal)
+        for ordinal in range(snapshot.archived_runs + 1, last + 1)
     )
 
 
@@ -113,15 +119,150 @@ def archive_sample(prefix: int) -> tuple[int, ...]:
     return (1, *range(max(2, prefix - 11), prefix + 1))
 
 
-def remember_run(memory: str, entry: w.ArchivedRun) -> str:
-    return extend_memory(
-        memory,
-        run_history(
-            entry.run,
-            entry.messages,
-            {tool.tool_call_id: tool for tool in entry.tools},
-        ),
+def archived_history(entry: w.ArchivedRun) -> tuple[Message, ...]:
+    return run_history(
+        entry.run, entry.messages, {tool.tool_call_id: tool for tool in entry.tools}
     )
+
+
+def remember_run(memory: str, entry: w.ArchivedRun) -> str:
+    return extend_memory(memory, archived_history(entry))
+
+
+@dataclass(frozen=True)
+class ForkPlan:
+    snapshot: w.Snapshot
+    memory: str
+    copy: ForkCopy
+
+
+def plan_fork(
+    snapshot: w.Snapshot,
+    current_memory: str,
+    params: w.ForkSession,
+    archived_entries: dict[int, w.ArchivedRun],
+    identity: str,
+    *,
+    rewind: bool,
+) -> ForkPlan:
+    """Select the original run for provenance before slicing its messages."""
+    through = saved_through(snapshot, params.through)
+    if params.before_message and params.message_id is None:
+        raise w.ProtocolError(
+            "invalid_params", "A before-message fork requires a message ID", -32602
+        )
+    if params.message_id is not None and (params.through is None or not through):
+        raise w.ProtocolError(
+            "invalid_params",
+            "A message fork requires a finished run ordinal",
+            -32602,
+        )
+    prefix = fork_prefix(snapshot, through)
+    if through <= snapshot.archived_runs:
+        tail = tuple(
+            archived_entries[ordinal] for ordinal in range(prefix + 1, through + 1)
+        )
+        memory = ""
+        for ordinal in archive_sample(prefix):
+            memory = remember_run(memory, archived_entries[ordinal])
+    else:
+        tail = recent_runs(snapshot, through)
+        memory = current_memory
+    forked_from = (
+        w.ForkOrigin(
+            session_id=snapshot.session_id,
+            run_id=tail[-1].run.run_id,
+            ordinal=through,
+            message_id=params.message_id,
+            before_message=params.before_message,
+            rewind=rewind,
+            rewind_head=snapshot.runs[-1].run_id if rewind else None,
+        )
+        if tail
+        else None
+    )
+    partial = None
+    if params.message_id is not None:
+        selected = tail[-1]
+        boundary = slice_run(selected, params.message_id, before=params.before_message)
+        if boundary != selected:
+            partial = selected.run.run_id
+        tail = tail[:-1] + ((boundary,) if boundary is not None else ())
+    candidate = w.Snapshot(
+        session_id=identity,
+        selection=snapshot.selection,
+        selection_endpoint=snapshot.selection_endpoint,
+        workspace_id=snapshot.workspace_id,
+        seq=0,
+        active_run_id=None,
+        title=snapshot.title[:51] + " (fork)",
+        runs=tuple(entry.run for entry in tail),
+        messages=tuple(message for entry in tail for message in entry.messages),
+        tools=tuple(tool for entry in tail for tool in entry.tools),
+        steering=tuple(item for entry in tail for item in entry.steering),
+        archived_runs=prefix,
+        forked_from=forked_from,
+    )
+    copy = ForkCopy(
+        snapshot.session_id,
+        prefix,
+        tuple(entry.run.run_id for entry in tail if entry.run.run_id != partial),
+    )
+    return ForkPlan(candidate, memory, copy)
+
+
+def retained_checkpoints(
+    candidate: w.Snapshot,
+    checkpoints: tuple[CompactionCheckpoint, ...],
+) -> tuple[CompactionCheckpoint, ...]:
+    # A fork may reuse only summaries whose entire input survived slicing.
+    retained = {m.message_id for m in candidate.messages}
+    return tuple(
+        c
+        for c in checkpoints
+        if c.through_message_id in retained
+        or (
+            c.through_ordinal is not None
+            and c.through_ordinal <= candidate.archived_runs
+        )
+    )
+
+
+@dataclass(frozen=True)
+class RewindPlan:
+    first: int
+    message_id: str
+    prompt: str
+    changes: tuple[tuple[str, bool], ...]
+
+
+def plan_rewind(history: tuple[w.ArchivedRun, ...], first: int | None) -> RewindPlan:
+    if first is None:
+        first = next(
+            (r.ordinal for r in reversed(history) if r.run.stop_reason != "compacted"),
+            None,
+        )
+    if first is None:
+        raise w.ProtocolError("conflict", "No conversation turn to undo")
+    entries = tuple(r for r in history if r.ordinal >= first)
+    if not entries or entries[0].run.stop_reason == "compacted":
+        raise w.ProtocolError(
+            "conflict", "Select a conversation turn, not a compaction"
+        )
+    message = entries[0].messages[0]
+    prompt = "".join(p.text for p in message.parts if isinstance(p, w.TextPart))
+    changes = tuple(
+        (
+            r.run.run_id,
+            any(
+                t.name in ("patch", "edit", "edit_file", "write", "create_file")
+                and t.status == "succeeded"
+                for t in r.tools
+            ),
+        )
+        for r in entries
+    )
+    return RewindPlan(first, message.message_id, prompt, changes)
 
 
 def export_line(kind: str, **fields: object) -> bytes:

@@ -8,10 +8,11 @@ from unittest.mock import patch
 
 import msgspec
 from eppect import succeed
+from fixture_model import open_workspace
+from terminal_driver import terminal
 
 from vega_punk import wire as w
 from vega_punk.domain import ModelReply, ToolCall, ToolResult
-from vega_punk.runtime import open_workspace
 from vega_punk.workspace import WorkspacePolicy
 
 
@@ -46,9 +47,7 @@ class CheckpointsTest(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.policy = WorkspacePolicy(allow_edits=True)
-        self.enterContext(
-            patch("vega_punk.runtime.DemoModel", return_value=EditModel())
-        )
+        self.enterContext(patch("fixture_model.DemoModel", return_value=EditModel()))
         (self.root / "source").write_bytes(b"start\r\n")
         (self.root / "deleted").write_text("before")
         (self.root / "deleted").chmod(0o751)
@@ -79,6 +78,43 @@ class CheckpointsTest(IsolatedAsyncioTestCase):
         return w.Changes(
             session_id=created.session_id, run_id=accepted.run_id
         ), snapshot.seq
+
+    async def test_rewind_redo_roundtrip_and_stale_file_protection(self):
+        db = self.root / "undo.sqlite"
+        async with open_workspace(self.root, policy=self.policy, state_file=db) as c:
+            changes, seq = await self.run_edits(c)
+            params = w.Rollback(
+                session_id=changes.session_id,
+                expected_seq=seq,
+                server_instance_id=c.instance_id,
+            )
+            preview = await c.rollback(params)
+            self.assertEqual(len(preview.files), 3)
+            self.assertEqual((self.root / "source").read_text(), "end")
+            undone = await c.rollback(msgspec.structs.replace(params, confirm=True))
+            self.assertEqual(undone.prompt, "edit")
+            self.assertEqual((self.root / "source").read_bytes(), b"start\r\n")
+            self.assertEqual((self.root / "deleted").read_text(), "before")
+            self.assertFalse((self.root / "added").exists())
+            self.assertFalse(c.sessions[undone.session_id].snapshot.messages)
+        async with open_workspace(self.root, policy=self.policy, state_file=db) as c:
+            redo = w.Rollback(
+                session_id=undone.session_id,
+                expected_seq=0,
+                server_instance_id=c.instance_id,
+                redo=True,
+                confirm=True,
+            )
+            (self.root / "deleted").write_text("local change")
+            with self.assertRaises(w.ProtocolError):
+                await c.rollback(redo)
+            self.assertFalse((self.root / "added").exists())
+            (self.root / "deleted").write_text("before")
+            applied = await c.rollback(redo)
+            self.assertEqual(applied.session_id, changes.session_id)
+            self.assertEqual((self.root / "source").read_text(), "end")
+            self.assertEqual((self.root / "added").read_text(), "new")
+            self.assertFalse((self.root / "deleted").exists())
 
     async def test_restart_review_conflict_selective_undo_and_delete(self):
         db = self.root / "sessions.sqlite"
@@ -156,25 +192,20 @@ class CheckpointsTest(IsolatedAsyncioTestCase):
             self.assertEqual((self.root / "other").read_text(), "end")
 
     async def test_terminal_review_requires_confirmation(self):
-        from textual.widgets import Button
 
         from vega_punk.tui import TerminalApp
 
         async with open_workspace(self.root, policy=self.policy) as controller:
             await self.run_edits(controller)
             app = TerminalApp(controller)
-            async with app.run_test(size=(100, 32)) as pilot:
+            async with terminal(app, size=(100, 32)) as pilot:
                 await pilot.pause()
-                await pilot.click("#saved-runs")
-                await pilot.pause()
-                await pilot.click("#changes-selected")
-                await pilot.pause()
-                undo = app.screen.query_one("#undo-files", Button)
-                await pilot.click(undo)
-                # Textual suppresses double clicks during the button animation.
-                await pilot.pause(undo.active_effect_duration + 0.05)
-                self.assertEqual(str(undo.label), "Confirm undo")
+                await pilot.press("ctrl+r", "enter")
+                await pilot.select("Changes")
+                await pilot.select("Undo all")
+                self.assertIn("Confirm undo", pilot.screen)
+                self.assertIn("› Cancel", pilot.screen)
                 self.assertEqual((self.root / "source").read_text(), "end")
-                await pilot.click("#undo-files")
+                await pilot.select("Confirm undo")
                 await pilot.pause()
                 self.assertEqual((self.root / "source").read_bytes(), b"start\r\n")

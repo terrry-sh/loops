@@ -3,13 +3,14 @@ export interface Usage { input_tokens: number; output_tokens: number; cache_crea
 export interface Run { plan: boolean; todos: {text: string; status: string}[]; run_id: string; status: RunStatus; stop_reason: string | null; error: string | null; usage: Usage | null }
 export type Part = { type: "text"; part_id: string; text: string } | { type: "tool_call"; part_id: string; tool_call_id: string };
 export type MessageStatus = "streaming" | "complete" | "interrupted" | "failed";
-export interface Message { status: MessageStatus; message_id: string; run_id: string; role: "user" | "assistant"; parts: Part[] }
+export interface ImageRef { image_id: string; width: number; height: number }
+export interface Message { images: ImageRef[]; status: MessageStatus; message_id: string; run_id: string; role: "user" | "assistant"; parts: Part[] }
 export interface Tool { tool_call_id: string; name: string; status: string; arguments_json: string; output: string | null; error: string | null }
-export interface SteeringInput { run_id: string; text: string; status: "pending" | "undelivered" }
-export interface PendingQuestion { question_id: string; run_id: string; question: string; options: string[] }
-export interface FollowUp { follow_up_id: string; text: string }
+export interface SteeringInput { imageCount: number; run_id: string; text: string; status: "pending" | "undelivered" }
+export interface PendingQuestion { approval: boolean; question_id: string; run_id: string; question: string; options: string[] }
+export interface FollowUp { imageCount: number; follow_up_id: string; text: string }
 export interface Transcript { messages: Message[]; tools: Tool[]; steering: SteeringInput[] }
-export interface Snapshot extends Transcript { session_id: string; seq: number; title: string; active_run_id: string | null; runs: Run[]; archived_runs: number; question: PendingQuestion | null; follow_ups: FollowUp[]; follow_ups_paused: boolean }
+export interface Snapshot extends Transcript { selection?: {provider: string; model: string; reasoning: string}; session_id: string; seq: number; title: string; active_run_id: string | null; runs: Run[]; archived_runs: number; question: PendingQuestion | null; follow_ups: FollowUp[]; follow_ups_paused: boolean }
 export interface ArchivedRun extends Transcript { ordinal: number; run: Run }
 export interface Summary { session_id: string; title: string; active: boolean; parent_id?: string }
 
@@ -52,7 +53,11 @@ function message(value: unknown): Message {
   if (role !== "user" && role !== "assistant") throw new Error("Unsupported message role");
   const status = text(v.status);
   if (!["streaming", "complete", "interrupted", "failed"].includes(status)) throw new Error("Unsupported message status");
-  return {status: status as MessageStatus, message_id: text(v.message_id), run_id: text(v.run_id), role, parts: array(v.parts).map(item => {
+  const images = array(v.images ?? []).map(value => {
+    const image = record(value);
+    return {image_id: text(image.image_id), width: seq(image.width), height: seq(image.height)};
+  });
+  return {images, status: status as MessageStatus, message_id: text(v.message_id), run_id: text(v.run_id), role, parts: array(v.parts).map(item => {
     const p = record(item);
     if (p.type === "text") return {type: "text", part_id: text(p.part_id), text: text(p.text)};
     if (p.type === "tool_call") return {type: "tool_call", part_id: text(p.part_id), tool_call_id: text(p.tool_call_id)};
@@ -68,7 +73,7 @@ function tool(value: unknown): Tool {
 function steeringInput(value: unknown): SteeringInput {
   const v = record(value);
   if (v.status !== "pending" && v.status !== "undelivered") throw new Error("Unsupported steering status");
-  return {run_id: text(v.run_id), text: text(v.text), status: v.status};
+  return {imageCount: array(v.images ?? []).length, run_id: text(v.run_id), text: text(v.text), status: v.status};
 }
 function transcript(v: Record<string, unknown>): Transcript {
   return {messages: array(v.messages).map(message), tools: array(v.tools).map(tool),
@@ -79,16 +84,18 @@ export function snapshot(value: unknown): Snapshot {
   const question = v.question == null ? null : record(v.question);
   const active = nullableText(v.active_run_id);
   if (question && question.run_id !== active) throw new Error("Question references an inactive run");
-  return {...transcript(v), session_id: text(v.session_id), seq: seq(v.seq), title: text(v.title),
+  const selected = v.selection == null ? undefined : record(v.selection);
+  const selection = selected && {provider: text(selected.provider), model: text(selected.model), reasoning: text(selected.reasoning ?? "default")};
+  return {...transcript(v), selection, session_id: text(v.session_id), seq: seq(v.seq), title: text(v.title),
     active_run_id: active, runs: array(v.runs).map(run),
     archived_runs: v.archived_runs === undefined ? 0 : seq(v.archived_runs),
     follow_ups: array(v.follow_ups ?? []).map(value => {
       const entry = record(value);
-      return {follow_up_id: text(entry.follow_up_id), text: text(entry.text)};
+      return {imageCount: array(entry.images ?? []).length, follow_up_id: text(entry.follow_up_id), text: text(entry.text)};
     }),
     follow_ups_paused: v.follow_ups_paused === true,
     question: question ? {
-      question_id: text(question.question_id), run_id: text(question.run_id),
+      approval: question.approval === true, question_id: text(question.question_id), run_id: text(question.run_id),
       question: text(question.question), options: array(question.options).map(text),
     } : null};
 }
@@ -105,7 +112,7 @@ export function notification(value: unknown, instance: string, subscription: str
   const v = record(value), p = record(v.params);
   if (v.jsonrpc !== "2.0" || v.method !== "session/event" || p.server_instance_id !== instance ||
       p.subscription_id !== subscription || p.session_id !== current.session_id) throw new Error("Event identity mismatch");
-  if (!["run/started", "run/updated", "message/started", "message/part_started", "message/text_delta", "message/finished", "tool/updated", "run/finished"].includes(text(p.type))) throw new Error("Unsupported event");
+  if (!["session/updated", "run/started", "run/updated", "message/started", "message/part_started", "message/text_delta", "message/finished", "tool/updated", "run/finished"].includes(text(p.type))) throw new Error("Unsupported event");
   if (seq(p.seq) !== current.seq + 1) throw new Error("Event gap; fresh snapshot required");
   const next = snapshot(p.snapshot);
   if (next.seq !== p.seq || next.session_id !== current.session_id) throw new Error("Snapshot mismatch");
@@ -186,6 +193,17 @@ export class Api {
       throw new RpcError(text(error.message), error.data ? text(record(error.data).kind) : "rpc_error");
     }
     return value.result;
+  }
+  async image(session: string, id: string): Promise<string> {
+    const response = await fetch("/v1/images/" + encodeURIComponent(session) + "/" + encodeURIComponent(id), {headers: this.headers});
+    if (!response.ok) throw new Error("Image unavailable");
+    const blob = await response.blob();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
   }
   async exportSession(sessionId: string, through: number): Promise<Blob> {
     const response = await fetch("/v1/session/export", {method: "POST",
